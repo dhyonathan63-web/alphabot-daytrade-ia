@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:broker": "node server.js",
+    "test:broker": "node --test broker.test.js",
     "build": "vite build",
     "lint": "oxlint",
     "preview": "vite preview"

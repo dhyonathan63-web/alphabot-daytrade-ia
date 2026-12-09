@@ -77,14 +77,14 @@ export default function App() {
 
   // Broker (Binance Testnet / Live) state
   const [showBrokerPanel, setShowBrokerPanel] = useState(false);
-  const [brokerEnv, setBrokerEnv] = useState('TESTNET');
+  const brokerEnv = 'TESTNET';
   const [brokerKey, setBrokerKey] = useState('');
   const [brokerSecret, setBrokerSecret] = useState('');
   const [brokerConnected, setBrokerConnected] = useState(false);
   const [brokerBalances, setBrokerBalances] = useState([]);
   const [brokerLoading, setBrokerLoading] = useState(false);
   const [brokerError, setBrokerError] = useState('');
-  const [executeOnBroker, setExecuteOnBroker] = useState(true);
+  const [brokerTest, setBrokerTest] = useState('');
 
   // Supervisor IA (Meta Llama 3.3 + WhatsApp + Telegram) & Walk-Forward state
   const [blindMetrics, setBlindMetrics] = useState(null);
@@ -115,8 +115,6 @@ export default function App() {
     positionSizePct,
     dailyMaxLossPct,
     circuitBreakerTripped,
-    brokerConnected,
-    executeOnBroker,
     macroTrend,
     orderBookImbalance: orderBook.imbalance,
   });
@@ -137,15 +135,13 @@ export default function App() {
       positionSizePct,
       dailyMaxLossPct,
       circuitBreakerTripped,
-      brokerConnected,
-      executeOnBroker,
       macroTrend,
       orderBookImbalance: orderBook.imbalance,
     };
   }, [
     botRunning, speedMode, balance, initialBalance, openPosition, brain,
     stopLossPct, takeProfitPct, useDynamicATR, regimeFilter, trailingStop, positionSizePct,
-    dailyMaxLossPct, circuitBreakerTripped, brokerConnected, executeOnBroker,
+    dailyMaxLossPct, circuitBreakerTripped,
     macroTrend, orderBook.imbalance,
   ]);
 
@@ -182,29 +178,6 @@ export default function App() {
     };
 
     const updatedBrain = learnFromTrade(s.brain, closedTrade, currentFeatures);
-
-    // If position was opened on Binance Spot Broker, close it on the broker too
-    if (s.brokerConnected && s.executeOnBroker && pos.brokerQty > 0 && pos.side === 'LONG') {
-      fetch('/api/broker/order', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          symbol,
-          side: 'SELL',
-          quantity: pos.brokerQty,
-        }),
-      })
-        .then((r) => r.json())
-        .then((res) => {
-          if (res.ok) {
-            setTrades((prev) =>
-              prev.map((t) => (t.id === closedTrade.id ? { ...t, brokerOrderId: res.orderId } : t))
-            );
-            refreshBrokerBalances();
-          }
-        })
-        .catch(() => {});
-    }
 
     setBalance(newBalance);
     setOpenPosition(null);
@@ -309,40 +282,10 @@ export default function App() {
           entryVector: features.featureVector,
           entrySignals: { ...features.signals },
           entryTime: lastCandle.timeLabel,
-          brokerOrderId: null,
-          brokerQty: 0,
         };
         setOpenPosition(newPos);
 
-        // Execute real Spot BUY on connected Binance Testnet/Live broker
-        if (s.brokerConnected && s.executeOnBroker && newPos.side === 'LONG') {
-          fetch('/api/broker/order', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              symbol,
-              side: 'BUY',
-              quoteOrderQty: notional,
-            }),
-          })
-            .then((r) => r.json())
-            .then((res) => {
-              if (res.ok) {
-                setOpenPosition((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        entryPrice: res.avgPrice || prev.entryPrice,
-                        brokerOrderId: res.orderId,
-                        brokerQty: res.executedQty,
-                      }
-                    : null
-                );
-                refreshBrokerBalances();
-              }
-            })
-            .catch(() => {});
-        }
+
       }
     }
   }, [closeCurrentPosition]);
@@ -597,52 +540,68 @@ export default function App() {
     };
   }, [continuousTrain]);
 
-  // Broker (Binance Testnet / Live) helpers
-  const refreshBrokerBalances = async () => {
-    try {
-      const res = await fetch('/api/broker/account');
-      const data = await res.json();
-      if (data.ok && data.balances) {
-        setBrokerBalances(data.balances);
-      }
-    } catch {
-      // ignore background balance refresh errors
+  // Local bridge: paper trading and exchange authentication are separate.
+  const brokerRequest = async (route, body) => {
+    const res = await fetch('/api/broker/' + route, body === undefined ? {} : {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (!(res.headers.get('content-type') || '').includes('application/json')) {
+      throw new Error('Inicie o servidor local com npm run dev:broker.');
     }
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'Não foi possível consultar a Testnet.');
+    return data;
   };
 
-  const handleConnectBroker = async (e) => {
-    e.preventDefault();
+  useEffect(() => {
+    if (!showBrokerPanel) return;
+    let alive = true;
+    fetch('/api/broker/status').then(res => res.json()).then(async data => {
+      if (!data.connected) return;
+      const res = await fetch('/api/broker/account');
+      const account = await res.json();
+      if (alive && account.ok) {
+        setBrokerConnected(true);
+        setBrokerBalances(account.balances || []);
+      }
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [showBrokerPanel]);
+
+  const runBrokerAction = async (fn) => {
     setBrokerLoading(true);
     setBrokerError('');
-    try {
-      const res = await fetch('/api/broker/connect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          environment: brokerEnv,
-          apiKey: brokerKey,
-          apiSecret: brokerSecret,
-        }),
-      });
-      const data = await res.json();
-      if (!data.ok) {
-        throw new Error(data.error || 'Falha ao conectar na corretora.');
-      }
-      setBrokerConnected(true);
-      setBrokerBalances(data.balances || []);
-    } catch (err) {
-      setBrokerError(err.message || 'Erro de conexão com o servidor da corretora.');
-      setBrokerConnected(false);
-    } finally {
-      setBrokerLoading(false);
-    }
+    setBrokerTest('');
+    try { await fn(); }
+    catch (err) { setBrokerError(err.message || 'Erro ao conectar à Testnet.'); }
+    finally { setBrokerLoading(false); }
   };
 
-  const handleDisconnectBroker = async () => {
-    await fetch('/api/broker/disconnect', { method: 'POST' }).catch(() => {});
+  const handleConnectBroker = (e) => {
+    e.preventDefault();
+    return runBrokerAction(async () => {
+      try {
+        const data = await brokerRequest('connect', {environment:brokerEnv, apiKey:brokerKey, apiSecret:brokerSecret});
+        setBrokerConnected(true);
+        setBrokerBalances(data.balances || []);
+      } finally {
+        setBrokerKey('');
+        setBrokerSecret('');
+      }
+    });
+  };
+
+  const handleDisconnectBroker = () => runBrokerAction(async () => {
+    await brokerRequest('disconnect', {});
     setBrokerConnected(false);
     setBrokerBalances([]);
-  };
+  });
+
+  const handleTestOrder = () => runBrokerAction(async () => {
+    const data = await brokerRequest('order-test', {symbol});
+    if (data.executed !== false) throw new Error('Resposta inesperada da Testnet.');
+    setBrokerTest('Compra de teste aceita para ' + data.symbol + '. Nenhuma ordem executada, nenhum saldo alterado.');
+  });
 
   const handleResetBrain = () => {
     const fresh = resetBrainStorage();
@@ -867,7 +826,7 @@ export default function App() {
                   ? 'bg-amber-500/20 border-amber-400 text-amber-300'
                   : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
               }`}
-              title="Conectar na corretora Binance Testnet ou Real"
+              title="Conectar à Binance Spot Testnet"
             >
               <Link2 className="w-3.5 h-3.5" />
               {brokerConnected ? `Corretora: ${brokerEnv}` : 'Conectar Corretora'}
@@ -896,17 +855,17 @@ export default function App() {
           </div>
         )}
 
-        {/* BROKER CONNECTION PANEL (BINANCE TESTNET / LIVE) */}
+        {/* BINANCE SPOT TESTNET */}
         {showBrokerPanel && (
           <div className="bg-slate-900 border border-amber-500/40 rounded-3xl p-5 shadow-xl space-y-4">
             <div className="flex flex-wrap justify-between items-start gap-3">
               <div>
                 <h3 className="font-bold text-white text-base flex items-center gap-2">
                   <KeyRound className="w-4 h-4 text-amber-400" />
-                  Treinar e Operar na Corretora (Binance Spot Testnet / Real)
+                  Binance Spot Testnet
                 </h3>
                 <p className="text-xs text-slate-400 mt-1">
-                  Conecte suas chaves da <strong>Binance Testnet</strong> para o robô enviar ordens reais no ambiente de testes da corretora (sem risco financeiro).{' '}
+                  Conecte apenas chaves HMAC da <strong>Binance Spot Testnet</strong>. Consulte o saldo fictício e valide uma ordem sem executá-la. O robô continua simulando separadamente.{' '}
                   <a
                     href="https://testnet.binance.vision/"
                     target="_blank"
@@ -920,6 +879,7 @@ export default function App() {
               {brokerConnected && (
                 <button
                   onClick={handleDisconnectBroker}
+                  disabled={brokerLoading}
                   className="px-3 py-1.5 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-300 text-xs font-bold"
                 >
                   Desconectar Corretora
@@ -929,21 +889,13 @@ export default function App() {
 
             {!brokerConnected ? (
               <form onSubmit={handleConnectBroker} className="grid md:grid-cols-4 gap-3 items-end">
-                <div>
-                  <label className="text-[10px] uppercase font-bold text-slate-400 block mb-1">Ambiente</label>
-                  <select
-                    value={brokerEnv}
-                    onChange={(e) => setBrokerEnv(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 text-white text-xs font-bold px-3 py-2.5 rounded-xl focus:outline-none focus:border-amber-400"
-                  >
-                    <option value="TESTNET">Binance Testnet (Sem Risco)</option>
-                    <option value="LIVE">Binance Real (Produção)</option>
-                  </select>
-                </div>
+                <div className="text-xs font-bold text-amber-300">Binance Spot Testnet • somente teste</div>
                 <div>
                   <label className="text-[10px] uppercase font-bold text-slate-400 block mb-1">API Key</label>
                   <input
-                    type="text"
+                    type="password"
+                    autoComplete="off"
+                    aria-label="API Key da Testnet"
                     required
                     value={brokerKey}
                     onChange={(e) => setBrokerKey(e.target.value)}
@@ -956,6 +908,8 @@ export default function App() {
                   <input
                     type="password"
                     required
+                    autoComplete="off"
+                    aria-label="API Secret da Testnet"
                     value={brokerSecret}
                     onChange={(e) => setBrokerSecret(e.target.value)}
                     placeholder="Cole sua Secret Key"
@@ -984,19 +938,15 @@ export default function App() {
                       ))}
                     </div>
                   </div>
-                  <label className="flex items-center gap-2 text-xs cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={executeOnBroker}
-                      onChange={(e) => setExecuteOnBroker(e.target.checked)}
-                      className="accent-amber-500 w-4 h-4"
-                    />
-                    <span className="text-amber-300 font-bold">Enviar ordens MARKET na corretora</span>
-                  </label>
+                  <button type="button" disabled={brokerLoading} onClick={handleTestOrder}
+                    className="rounded-lg border border-amber-500/40 px-3 py-2 text-xs font-bold text-amber-300 disabled:opacity-50">
+                    Validar compra de teste • {symbol}
+                  </button>
                 </div>
               </div>
             )}
 
+            {brokerTest && <p role="status" className="text-xs text-emerald-300">{brokerTest}</p>}
             {brokerError && (
               <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-300 text-xs">
                 Erro: {brokerError}

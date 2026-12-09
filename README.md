@@ -1,16 +1,15 @@
-# React + Vite
+# AlphaBot IA • Binance Spot Testnet
+A interface mantém o simulador do robô separado da conexão com a Binance. Esta versão não executa ordens, nem mesmo no ambiente de teste: usa o endpoint oficial de validação de ordens, que não altera o saldo. Não contém opção de produção na ponte. O gráfico pode usar cotações públicas da Binance, sem credenciais.
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+## Executar localmente
+1. Instale as dependências com `npm ci`.
+2. Em um terminal, execute `npm run dev:broker`. A ponte ouve somente em 127.0.0.1.
+3. Em outro terminal, execute `npm run dev` e abra a URL local indicada.
+4. Em [Binance Spot Testnet](https://testnet.binance.vision/), entre e gere um par HMAC **de teste**. No menu Corretora do app local, informe o par e confira o saldo fictício. Não use uma chave real. Não mande nenhuma chave por chat, não salve em arquivo do projeto e não suba a ponte em um servidor público.
+5. Clique **Validar compra de teste** para enviar uma validação de MARKET de 20 USDT simulados no par selecionado. A validação não é enviada à fila de execução e não gera uma posição. Use **Desconectar** para limpar as chaves da memória da ponte.
 
-Currently, two official plugins are available:
+A sessão apaga as chaves no fechamento da ponte ou ao desconectar. A integração não habilita execução automática, conta real ou avaliação de lucratividade. O Supervisor do AlphaBot é separado desta conversa.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
-
-## React Compiler
-
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the Oxlint configuration
-
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
+## Verificar
+`npm run test:broker` testa a API simulada local com credenciais fictícias.
+`npm run build` compila a interface.
