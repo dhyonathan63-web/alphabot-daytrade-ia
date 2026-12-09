@@ -26,6 +26,9 @@ import {
   buildWhatsAppReportUrl, sendTelegramAlert
 } from './engine/aiCoach';
 
+import { PaperAuditPanel } from './PaperAuditPanel';
+import { loadAuditJournal, persistAuditJournal } from './engine/paperAuditor';
+
 const FEE_PER_SIDE = 0.0005; // 0.05% per side (0.10% round-trip)
 
 export default function App() {
@@ -42,10 +45,12 @@ export default function App() {
   const [balance, setBalance] = useState(1000);
   const [openPosition, setOpenPosition] = useState(null);
   const [trades, setTrades] = useState([]);
+  const [auditJournal, setAuditJournal] = useState(loadAuditJournal);
+  useEffect(() => { persistAuditJournal(auditJournal); }, [auditJournal]);
   const [equityHistory, setEquityHistory] = useState([{ label: 'Início', equity: 1000 }]);
 
   // Risk Management & IA v2.0 config
-  const [speedMode, setSpeedMode] = useState('TURBO');       // 'TURBO' (3s ticks) | 'CANDLE'
+  const [speedMode, setSpeedMode] = useState('CANDLE');       // 'TURBO' (3s ticks) | 'CANDLE'
   const [stopLossPct, setStopLossPct] = useState(0.15);      // 0.15%
   const [takeProfitPct, setTakeProfitPct] = useState(0.25);  // 0.25%
   const [useDynamicATR, setUseDynamicATR] = useState(true);
@@ -149,7 +154,8 @@ export default function App() {
   const closeCurrentPosition = useCallback((exitPrice, exitReason, currentFeatures, candleTimeLabel) => {
     const s = stateRef.current;
     const pos = s.openPosition;
-    if (!pos) return;
+    if (!pos || pos.symbol !== symbol || pos.timeframe !== timeframe) return;
+    stateRef.current = { ...s, openPosition: null };
 
     const rawPnlPct =
       pos.side === 'LONG'
@@ -183,6 +189,11 @@ export default function App() {
     setOpenPosition(null);
     setBrain(updatedBrain);
     setTrades((prev) => [closedTrade, ...prev].slice(0, 100));
+    if (pos.side === 'LONG') {
+      const observation = {symbol, timeframe, closedAt:Date.now(), side:closedTrade.side,
+        pnlUsd:closedTrade.pnlUsd, notional:closedTrade.notional, entryVector:closedTrade.entryVector};
+      setAuditJournal(prev => [...prev.slice(-2999), observation]);
+    }
     setEquityHistory((prev) => [
       ...prev.slice(-59),
       { label: closedTrade.time, equity: newBalance },
@@ -194,7 +205,7 @@ export default function App() {
       setCircuitBreakerTripped(true);
       setBotRunning(false);
     }
-  }, [symbol]);
+  }, [symbol, timeframe]);
 
   // Evaluate AI decision & risk rules on latest candles
   const evaluateMarketTick = useCallback((updatedCandles, isCandleClosed = false) => {
@@ -211,6 +222,7 @@ export default function App() {
     // 1. Always check Stop Loss / Take Profit / Trailing Stop on every tick if position is open
     if (s.openPosition) {
       const pos = s.openPosition;
+      if (pos.symbol !== symbol || pos.timeframe !== timeframe) return;
       const rawPnlPct =
         pos.side === 'LONG'
           ? (currentPrice - pos.entryPrice) / pos.entryPrice
@@ -257,7 +269,7 @@ export default function App() {
       return;
     }
 
-    if (!s.openPosition && (decision.action === 'BUY' || decision.action === 'SELL')) {
+    if (!s.openPosition && decision.action === 'BUY') {
       const canEnterTurbo = isTurbo && now - lastTradeAtRef.current > 4000 && decision.confidence >= 25;
       if (isCandleClosed || canEnterTurbo || decision.confidence >= 55) {
         lastTradeAtRef.current = now;
@@ -272,7 +284,8 @@ export default function App() {
           Math.max(12, ((s.balance * s.positionSizePct) / 100) * (decision.sizeMultiplier || 1)).toFixed(2)
         );
         const newPos = {
-          side: decision.action === 'BUY' ? 'LONG' : 'SHORT',
+          symbol, timeframe,
+          side: 'LONG',
           entryPrice: currentPrice,
           notional,
           slPct,
@@ -283,12 +296,13 @@ export default function App() {
           entrySignals: { ...features.signals },
           entryTime: lastCandle.timeLabel,
         };
+        stateRef.current = { ...s, openPosition: newPos };
         setOpenPosition(newPos);
 
 
       }
     }
-  }, [closeCurrentPosition]);
+  }, [closeCurrentPosition, symbol, timeframe]);
 
   // Load historical candles & subscribe to live Binance WebSocket when pair/timeframe changes
   useEffect(() => {
@@ -613,6 +627,7 @@ export default function App() {
     setBalance(initialBalance);
     setOpenPosition(null);
     setTrades([]);
+    setAuditJournal([]);
     setEquityHistory([{ label: 'Início', equity: initialBalance }]);
     setCircuitBreakerTripped(false);
   };
@@ -702,7 +717,7 @@ export default function App() {
   const handleSendTelegram = async () => {
     setTgStatus('Enviando...');
     try {
-      const msg = `*AlphaBot IA (${symbol} ${timeframe})*\nGeração #${brain.generation} | Win Rate: ${localAudit.winRate}%\nProfit Factor: ${localAudit.profitFactor} | Drawdown Cego: ${localAudit.maxDrawdownPct}%\nProntidão p/ Real: ${localAudit.readinessScore}%`;
+      const msg = `*AlphaBot IA (${symbol} ${timeframe})*\nGeração #${brain.generation} | Win Rate: ${localAudit.winRate}%\nProfit Factor: ${localAudit.profitFactor} | Drawdown Cego: ${localAudit.maxDrawdownPct}%\nCritérios do treino demo: ${localAudit.readinessScore}%`;
       await sendTelegramAlert(tgToken, tgChatId, msg);
       setTgStatus('Alerta enviado para seu Telegram!');
     } catch (err) {
@@ -752,6 +767,7 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto">
             <select
               value={symbol}
+              disabled={!!openPosition}
               onChange={(e) => setSymbol(e.target.value)}
               disabled={!!openPosition}
               className="bg-slate-950 border border-slate-700 text-white text-xs font-bold px-3 py-2.5 rounded-2xl focus:outline-none focus:border-emerald-500 disabled:opacity-50"
@@ -763,6 +779,7 @@ export default function App() {
 
             <select
               value={timeframe}
+              disabled={!!openPosition}
               onChange={(e) => setTimeframe(e.target.value)}
               className="bg-slate-950 border border-slate-700 text-white text-xs font-semibold px-3 py-2.5 rounded-2xl focus:outline-none focus:border-emerald-500"
             >
@@ -1466,18 +1483,19 @@ export default function App() {
 
             {bottomTab === 'supervisor' && (
               <div className="p-5 space-y-5 text-xs">
-                {/* Walk-Forward Readiness Checklist + Quantitative Coach */}
+                <PaperAuditPanel journal={auditJournal} symbol={symbol} timeframe={timeframe} />
+                {/* Historical diagnostics are not evidence of production readiness. */}
                 <div className="grid md:grid-cols-2 gap-4">
                   <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 space-y-3">
                     <div className="flex items-center justify-between">
                       <h4 className="font-bold text-white text-sm flex items-center gap-2">
                         <ShieldCheck className="w-4 h-4 text-emerald-400" />
-                        Prontidão: Testnet → Dinheiro Real
+                        Indicadores do treino (modo demo)
                       </h4>
                       <span className={`px-2.5 py-0.5 rounded-full font-black ${
                         localAudit.readinessScore >= 75 ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
                       }`}>
-                        {localAudit.readinessScore}% Pronto
+                        {localAudit.readinessScore}% dos critérios do treino
                       </span>
                     </div>
                     <div className="space-y-2">

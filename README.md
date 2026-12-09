@@ -13,3 +13,11 @@ A sessão apaga as chaves no fechamento da ponte ou ao desconectar. A integraç�
 ## Verificar
 `npm run test:broker` testa a API simulada local com credenciais fictícias.
 `npm run build` compila a interface.
+
+## IA Auditora (aba Supervisor)
+A auditora treina uma regressão logística local com os sinais de entrada de operações Spot fechadas no simulador. O treino usa o primeiro bloco; o restante é avaliado em ordem cronológica. O diário é separado por par e intervalo, sem misturar replay histórico com execução simulada ao vivo. Os registros ficam neste navegador e são limpos ao zerar a conta. O painel começa a avaliar com 70 operações válidas (ao menos 40 de treino e 30 de teste).
+
+O painel compara o erro de previsão com a frequência das vitórias no treino. Mede a taxa de operações vencedoras, lucro líquido, queda do saldo e sensibilidade a +0,05% por operação. O placar antigo do treino não é uma estimativa de probabilidade nem autorização para produção. Pelo critério de Spot, sinais de venda não abrem posição vendida no simulador. Nenhuma dessas checagens liga execução na Binance.
+
+Com `node --test auditor.test.js broker.test.js`, rode os testes locais.
+O utilitário `node avaliar-spot.mjs caminho.json` compara o filtro experimental com a regra base em blocos cronológicos, usando arquivo de velas BTCUSDT de 5 min no formato da API pública da Binance. O filtro experimental não está ativo no app. O replay pressupõe execução no fechamento e não modela livro de ofertas, preenchimentos parciais ou posições em aberto no fim de cada bloco.

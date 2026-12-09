@@ -29,7 +29,7 @@ export function analyzePerformanceLocally({ brain, trades, blindMetrics, config 
   const dd = blindMetrics ? blindMetrics.maxDrawdownPct : 0;
   const winRate = brain.totalTrades > 0 ? (brain.wins / brain.totalTrades) * 100 : 0;
 
-  // Readiness criteria before moving from Testnet to Real Money
+  // Historical diagnostics, not evidence of production readiness
   const checks = [
     {
       label: 'Experiência Mínima (≥ 200 operações aprendidas)',
@@ -119,7 +119,7 @@ Analise os dados atuais abaixo e dê um diagnóstico objetivo em português do B
 - Pesos Neurais Atuais: ${topWeights}
 - Últimas 5 operações: ${JSON.stringify((recentTrades || []).slice(0, 5).map((t) => ({ side: t.side, pnlPct: (t.pnlPct * 100).toFixed(2) + '%', motivo: t.exitReason })))}
 
-Diga: (1) Nota de 0 a 10 para o momento atual, (2) Principal ponto fraco detectado, (3) 2 ajustes práticos de risco/timeframe/indicadores para melhorar o Profit Factor, (4) Se já está pronto para Binance Testnet ou dinheiro real.`;
+Diga: (1) Nota de 0 a 10 para o momento atual, (2) Principal ponto fraco detectado, (3) 2 ajustes práticos de risco/timeframe/indicadores para melhorar o Profit Factor, (4) Quais testes em simulação ainda faltam; não recomende operar com saldo real.`;
 
   const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
     method: 'POST',
@@ -160,7 +160,7 @@ export function buildWhatsAppReportUrl({ symbol, timeframe, brain, audit, blindM
     `• Geração: #${brain.generation} (${brain.totalTrades} trades)`,
     `• Taxa de Acerto: ${audit.winRate}%`,
     `• Profit Factor: ${audit.profitFactor} | Drawdown Cego: ${audit.maxDrawdownPct}%`,
-    `• Prontidão p/ Real: ${audit.readinessScore}%`,
+    `• Critérios do treino demo: ${audit.readinessScore}%`,
     blindMetrics ? `• Teste Cego (30%): ${blindMetrics.tradesCount} ops | ${blindMetrics.netPnlPct >= 0 ? '+' : ''}${blindMetrics.netPnlPct}%` : '',
     `• Top Pesos: ${weightsStr}`,
     '',

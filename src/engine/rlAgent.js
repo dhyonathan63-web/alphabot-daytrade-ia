@@ -5,7 +5,7 @@
  * - Adaptive Indicator Weights (EMA, RSI, MACD, Bollinger, Volume, Macro 15m, Order Book)
  * - Market Regime Filter (ADX) & Anti-Tilt Loss Streak Protection
  */
-import { createNeuralNet, forwardMLP, recordAndReplay } from './neuralNet';
+import { createNeuralNet, forwardMLP, recordAndReplay } from './neuralNet.js';
 
 const BRAIN_STORAGE_KEY = 'alphabot_rl_brain_v2';
 

@@ -1,5 +1,5 @@
-import { extractMarketFeatures, calcEMASeries } from './indicators';
-import { decideAction, learnFromTrade, saveBrain } from './rlAgent';
+import { extractMarketFeatures, calcEMASeries } from './indicators.js';
+import { decideAction, learnFromTrade, saveBrain } from './rlAgent.js';
 
 function computeMetrics(trades, equityCurve, initialBalance) {
   let grossProfit = 0;
@@ -40,13 +40,15 @@ function computeMetrics(trades, equityCurve, initialBalance) {
   };
 }
 
-function simulateSlice(initialBrain, candles, config, shouldLearn = true) {
+export function simulateSlice(initialBrain, candles, config, shouldLearn = true) {
   const {
     stopLossPct = 0.0015,
     takeProfitPct = 0.0025,
     useDynamicATR = true,
     regimeFilter = true,
     feePerSide = 0.0005,
+    extraRoundTrip = 0,
+    minBuyScore = 0,
     initialBalance = 1000,
     positionSizePct = 0.25,
   } = config;
@@ -90,7 +92,7 @@ function simulateSlice(initialBrain, candles, config, shouldLearn = true) {
       }
 
       if (exitReason) {
-        const netPnlPct = rawPnlPct - feePerSide * 2;
+        const netPnlPct = rawPnlPct - feePerSide * 2 - extraRoundTrip;
         const pnlUsd = openPos.notional * netPnlPct;
         balance += pnlUsd;
 
@@ -130,7 +132,7 @@ function simulateSlice(initialBrain, candles, config, shouldLearn = true) {
         regimeFilter,
       });
 
-      if (decision.action === 'BUY' || decision.action === 'SELL') {
+      if (decision.action === 'BUY' && decision.weightedScore >= minBuyScore) {
         const dynSL = useDynamicATR && features.atrPct > 0
           ? Math.max(0.0014, Math.min(0.015, features.atrPct * 1.3))
           : stopLossPct;
@@ -140,7 +142,7 @@ function simulateSlice(initialBrain, candles, config, shouldLearn = true) {
 
         const notional = Math.max(10, balance * positionSizePct * (decision.sizeMultiplier || 1));
         openPos = {
-          side: decision.action === 'BUY' ? 'LONG' : 'SHORT',
+          side: 'LONG',
           entryPrice: price,
           notional,
           slPct: dynSL,
