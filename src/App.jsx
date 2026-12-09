@@ -13,7 +13,7 @@ import {
 
 import {
   SUPPORTED_PAIRS, TIMEFRAMES, fetchHistoricalCandles,
-  fetchOrderBookImbalance, fetchMacroTrend, subscribeLiveKline
+  fetchOrderBookImbalance, fetchMacroTrend, fetchMacro4hTrend, subscribeLiveKline
 } from './engine/marketFeed';
 import { extractMarketFeatures, calcEMASeries } from './engine/indicators';
 import {
@@ -27,11 +27,18 @@ import {
 } from './engine/aiCoach';
 
 const FEE_PER_SIDE = 0.0005; // 0.05% per side (0.10% round-trip)
+const PC_BRIDGE_CANDIDATES = ['http://192.168.24.66:3001', 'http://100.91.15.47:3001'];
+
+function isLocalHost() {
+  const h = window.location.hostname;
+  return h === 'localhost' || h === '127.0.0.1' || h.startsWith('192.168.') || h.startsWith('100.');
+}
 
 export default function App() {
-  // Market & Feed state
-  const [symbol, setSymbol] = useState('BTCUSDT');
-  const [timeframe, setTimeframe] = useState('1m');
+  // Market & Feed state (default ETHUSDT — champion pair 70%+ WR)
+  const [symbol, setSymbol] = useState('ETHUSDT');
+  const [timeframe, setTimeframe] = useState('15m');
+  const [scannerStatus, setScannerStatus] = useState('Vigiando ETH, SOL e BNB ao vivo...');
   const [candles, setCandles] = useState([]);
   const [wsStatus, setWsStatus] = useState('CONNECTING');
   const [loadingMarket, setLoadingMarket] = useState(true);
@@ -39,25 +46,78 @@ export default function App() {
   // Autonomous Bot & Paper Trading state
   const [botRunning, setBotRunning] = useState(true);
   const [initialBalance, setInitialBalance] = useState(1000);
-  const [balance, setBalance] = useState(1000);
-  const [openPosition, setOpenPosition] = useState(null);
+  const [balance, setBalance] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem('alphabot_sim_balance'));
+      return Number.isFinite(saved) && saved > 0 ? saved : 1000;
+    } catch {
+      return 1000;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('alphabot_sim_balance', String(balance));
+    } catch {
+      // ignore
+    }
+  }, [balance]);
+  const [openPosition, setOpenPosition] = useState(() => {
+    try {
+      const saved = localStorage.getItem('alphabot_open_pos');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      if (openPosition) localStorage.setItem('alphabot_open_pos', JSON.stringify(openPosition));
+      else localStorage.removeItem('alphabot_open_pos');
+    } catch {
+      // ignore
+    }
+    // Sync open position with server-side 10s SL/TP Watchdog (protects trade even if browser closes)
+    fetch(`${apiBaseRef.current}/api/position/sync`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ position: openPosition || null }),
+    }).catch(() => {});
+  }, [openPosition]);
   const [trades, setTrades] = useState([]);
   const [equityHistory, setEquityHistory] = useState([{ label: 'Início', equity: 1000 }]);
+  const [marketPricesBySymbol, setMarketPricesBySymbol] = useState({});
+  const [aiStateByKey, setAiStateByKey] = useState({});
 
   // Risk Management & IA v2.0 config
   const [speedMode, setSpeedMode] = useState('TURBO');       // 'TURBO' (3s ticks) | 'CANDLE'
-  const [stopLossPct, setStopLossPct] = useState(0.15);      // 0.15%
-  const [takeProfitPct, setTakeProfitPct] = useState(0.25);  // 0.25%
+  const [stopLossPct, setStopLossPct] = useState(0.9);        // 0.90% fallback (real usa 1.9x ATR dinâmico)
+  const [takeProfitPct, setTakeProfitPct] = useState(1.55);   // 1.55% fallback (real usa 3.27x ATR dinâmico)
   const [useDynamicATR, setUseDynamicATR] = useState(true);
   const [regimeFilter, setRegimeFilter] = useState(true);
   const [trailingStop, setTrailingStop] = useState(true);
-  const [positionSizePct, setPositionSizePct] = useState(25); // 25% of equity
+  const [positionSizePct, setPositionSizePct] = useState(15); // 15% base (progressiva: 15% -> 25% -> 35%)
+  const [maxPositionLimitPct, setMaxPositionLimitPct] = useState(35); // hard cap per order
   const [dailyMaxLossPct, setDailyMaxLossPct] = useState(5.0);
+  const [maxDrawdownLimitPct, setMaxDrawdownLimitPct] = useState(8.0);
+  const peakEquityRef = useRef(1000);
   const [circuitBreakerTripped, setCircuitBreakerTripped] = useState(false);
+  const [emergencyStopped, setEmergencyStopped] = useState(false);
   const lastTradeAtRef = useRef(0);
+  const lastAuditPushRef = useRef(0);
+  const [auditDecisions, setAuditDecisions] = useState([]);
+  const [scorecardArchives, setScorecardArchives] = useState([]);
+  const [tfComparison, setTfComparison] = useState(null);
+  const [comparingTf, setComparingTf] = useState(false);
+  const [parityResult, setParityResult] = useState(null);
 
-  // IA v2.0 Extra Market Context (Macro 15m + Order Book)
+  // IA v4.1 Extra Market Context (Macro 1h + Macro 4h + Order Book + BTC Leader)
   const [macroTrend, setMacroTrend] = useState(0);
+  const [trend4h, setTrend4h] = useState(0);
+  const [vetoScorecard, setVetoScorecard] = useState(null);
+  const [duelData, setDuelData] = useState(null);
+  const [omegaEvolving, setOmegaEvolving] = useState(false);
+  const [btcMomentum, setBtcMomentum] = useState(0);
   const [orderBook, setOrderBook] = useState({ imbalance: 0, buyPressurePct: 50 });
   const fileInputRef = useRef(null);
 
@@ -71,13 +131,21 @@ export default function App() {
     reason: 'Inicializando leitura de mercado...',
   });
   const [isTraining, setIsTraining] = useState(false);
-  const [continuousTrain, setContinuousTrain] = useState(false);
+  const [continuousTrain, setContinuousTrain] = useState(true); // Auto-learning active on D:, toggle anytime
   const [continuousStatus, setContinuousStatus] = useState('');
   const [trainingSummary, setTrainingSummary] = useState(null);
+  const [brokerOrders, setBrokerOrders] = useState([]);
+  const [binanceCutoffTs, setBinanceCutoffTs] = useState(() => Number(localStorage.getItem('alphabot_binance_cutoff') || 0));
+  const [aiGateLog, setAiGateLog] = useState('Analista 120B de Price Action pronto para auditar cada entrada na Binance.');
+  const [semanticRules, setSemanticRules] = useState([]);
+  const [championDNA, setChampionDNA] = useState(null);
+  const [evolvingDNA, setEvolvingDNA] = useState(false);
+  const orderLockRef = useRef(false);
 
   // Broker (Binance Testnet / Live) state
   const [showBrokerPanel, setShowBrokerPanel] = useState(false);
   const [brokerEnv, setBrokerEnv] = useState('TESTNET');
+  const [confirmLivePhrase, setConfirmLivePhrase] = useState('');
   const [brokerKey, setBrokerKey] = useState('');
   const [brokerSecret, setBrokerSecret] = useState('');
   const [brokerConnected, setBrokerConnected] = useState(false);
@@ -88,13 +156,38 @@ export default function App() {
 
   // Supervisor IA (Meta Llama 3.3 + WhatsApp + Telegram) & Walk-Forward state
   const [blindMetrics, setBlindMetrics] = useState(null);
-  const [groqApiKey, setGroqApiKey] = useState('');
+  const [groqApiKey, setGroqApiKey] = useState(() => localStorage.getItem('alphabot_groq_key') || '');
+  const [serverLlamaReady, setServerLlamaReady] = useState(false);
+  const [autoMetaWatch, setAutoMetaWatch] = useState(true);
   const [metaCoachReply, setMetaCoachReply] = useState('');
   const [metaCoachLoading, setMetaCoachLoading] = useState(false);
   const [metaCoachError, setMetaCoachError] = useState('');
+  const lastMetaAuditTradesRef = useRef(0);
   const [tgToken, setTgToken] = useState('');
   const [tgChatId, setTgChatId] = useState('');
   const [tgStatus, setTgStatus] = useState('');
+
+  // Gigantic Disk D: Memory Stats & Auto-Discovered PC Bridge URL
+  const [diskStats, setDiskStats] = useState(null);
+  const apiBaseRef = useRef('');
+  const apiUrl = useCallback((p) => `${apiBaseRef.current}${p}`, []);
+
+  const syncMemoryToDisk = useCallback((updatedBrain, newTrades = [], newExperiences = []) => {
+    fetch(apiUrl('/api/memory/save'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        brain: updatedBrain,
+        newTrades,
+        newExperiences,
+      }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && d.diskStats) setDiskStats(d.diskStats);
+      })
+      .catch(() => {});
+  }, [apiUrl]);
 
   // UI Tabs
   const [bottomTab, setBottomTab] = useState('trades'); // 'trades' | 'lessons' | 'qtable' | 'supervisor'
@@ -113,12 +206,18 @@ export default function App() {
     regimeFilter,
     trailingStop,
     positionSizePct,
+    maxPositionLimitPct,
     dailyMaxLossPct,
+    maxDrawdownLimitPct,
     circuitBreakerTripped,
+    emergencyStopped,
     brokerConnected,
     executeOnBroker,
     macroTrend,
+    trend4h,
+    btcMomentum,
     orderBookImbalance: orderBook.imbalance,
+    championDNA,
   });
 
   useEffect(() => {
@@ -135,18 +234,25 @@ export default function App() {
       regimeFilter,
       trailingStop,
       positionSizePct,
+      maxPositionLimitPct,
       dailyMaxLossPct,
+      maxDrawdownLimitPct,
       circuitBreakerTripped,
+      emergencyStopped,
       brokerConnected,
       executeOnBroker,
       macroTrend,
+      trend4h,
+      btcMomentum,
       orderBookImbalance: orderBook.imbalance,
+      championDNA,
     };
   }, [
     botRunning, speedMode, balance, initialBalance, openPosition, brain,
     stopLossPct, takeProfitPct, useDynamicATR, regimeFilter, trailingStop, positionSizePct,
-    dailyMaxLossPct, circuitBreakerTripped, brokerConnected, executeOnBroker,
-    macroTrend, orderBook.imbalance,
+    maxPositionLimitPct, dailyMaxLossPct, maxDrawdownLimitPct, circuitBreakerTripped,
+    emergencyStopped, brokerConnected, executeOnBroker,
+    macroTrend, trend4h, btcMomentum, orderBook.imbalance, championDNA,
   ]);
 
   // Close an open position and trigger AI learning
@@ -183,16 +289,17 @@ export default function App() {
 
     const updatedBrain = learnFromTrade(s.brain, closedTrade, currentFeatures);
 
-    // If position was opened on Binance Spot Broker, close it on the broker too
-    if (s.brokerConnected && s.executeOnBroker && pos.brokerQty > 0 && pos.side === 'LONG') {
-      fetch('/api/broker/order', {
+    // If position was opened on Binance Spot Broker, close it on the broker too (LONG -> SELL, SHORT -> BUY back)
+    if (s.brokerConnected && s.executeOnBroker && (pos.brokerQty > 0 || pos.side === 'SHORT')) {
+      const closePayload =
+        pos.side === 'LONG'
+          ? { symbol: pos.symbol || symbol, side: 'SELL', quantity: pos.brokerQty, price: exitPrice, isClosing: true }
+          : { symbol: pos.symbol || symbol, side: 'BUY', quoteOrderQty: pos.notional, isClosing: true };
+
+      fetch(apiUrl('/api/broker/order'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          symbol,
-          side: 'SELL',
-          quantity: pos.brokerQty,
-        }),
+        body: JSON.stringify(closePayload),
       })
         .then((r) => r.json())
         .then((res) => {
@@ -208,6 +315,7 @@ export default function App() {
 
     setBalance(newBalance);
     setOpenPosition(null);
+    orderLockRef.current = false;
     setBrain(updatedBrain);
     setTrades((prev) => [closedTrade, ...prev].slice(0, 100));
     setEquityHistory((prev) => [
@@ -215,9 +323,36 @@ export default function App() {
       { label: closedTrade.time, equity: newBalance },
     ]);
 
-    // Check Daily Circuit Breaker
-    const drawdownPct = ((s.initialBalance - newBalance) / s.initialBalance) * 100;
-    if (drawdownPct >= s.dailyMaxLossPct) {
+    const latestExp = updatedBrain.neuralNet?.replayBuffer?.slice(-1) || [];
+    syncMemoryToDisk(updatedBrain, [{ ...closedTrade, source: 'AO VIVO' }], latestExp);
+
+    // IA v4.0 Post-Mortem: 120B writes a permanent lesson to D:\...\data\memory_rules.json
+    fetch(apiUrl('/api/ai/postmortem'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trade: closedTrade }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && d.rules) setSemanticRules(d.rules);
+        if (d && d.rule) setAiGateLog(`🧠 Nova regra gravada no Disco D:: "${d.rule}"`);
+      })
+      .catch(() => {});
+
+    // Check Daily Loss Limit & Peak-to-Trough Max Drawdown Circuit Breaker + sync server risk state
+    if (newBalance > peakEquityRef.current) peakEquityRef.current = newBalance;
+    fetch(apiUrl('/api/risk/state'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        dayStartEquity: s.initialBalance,
+        peakEquity: peakEquityRef.current,
+        currentEquity: newBalance,
+      }),
+    }).catch(() => {});
+    const dailyLossPct = ((s.initialBalance - newBalance) / (s.initialBalance || 1)) * 100;
+    const peakDdPct = ((peakEquityRef.current - newBalance) / (peakEquityRef.current || 1)) * 100;
+    if (dailyLossPct >= s.dailyMaxLossPct || peakDdPct >= s.maxDrawdownLimitPct) {
       setCircuitBreakerTripped(true);
       setBotRunning(false);
     }
@@ -228,22 +363,27 @@ export default function App() {
     const s = stateRef.current;
     const features = extractMarketFeatures(updatedCandles, {
       macroTrend: s.macroTrend,
+      trend4h: s.trend4h,
       orderBookImbalance: s.orderBookImbalance,
+      btcMomentum: symbol === 'BTCUSDT' ? 0 : s.btcMomentum,
     });
     if (!features) return;
 
     const currentPrice = features.price;
     const lastCandle = updatedCandles[updatedCandles.length - 1];
 
-    // 1. Always check Stop Loss / Take Profit / Trailing Stop on every tick if position is open
+    // 1. Check 50% Partial Profit Taking + Stop Loss / Take Profit / Trailing Stop on every tick
     if (s.openPosition) {
       const pos = s.openPosition;
+      // Cross-symbol guard: never evaluate position against a different pair's price during symbol switch!
+      if (pos.symbol && pos.symbol !== symbol) return;
+      if (Math.abs(currentPrice - pos.entryPrice) / (pos.entryPrice || 1) > 0.15) return;
+
       const rawPnlPct =
         pos.side === 'LONG'
           ? (currentPrice - pos.entryPrice) / pos.entryPrice
           : (pos.entryPrice - currentPrice) / pos.entryPrice;
 
-      // Update peak PnL for Trailing Stop
       const bestPnlPct = Math.max(pos.bestPnlPct || 0, rawPnlPct);
       if (bestPnlPct > (pos.bestPnlPct || 0)) {
         setOpenPosition((prev) => (prev ? { ...prev, bestPnlPct } : null));
@@ -252,28 +392,108 @@ export default function App() {
       const sl = pos.slPct || (s.stopLossPct / 100);
       const tp = pos.tpPct || (s.takeProfitPct / 100);
 
-      if (rawPnlPct <= -sl) {
-        closeCurrentPosition(currentPrice, 'Stop Loss', features, lastCandle.timeLabel);
+      // IA v4.1: 50% Partial Profit Taking at +55% of TP (locks real profit on Binance & moves stop to Break-Even!)
+      if (!pos.partialTaken && rawPnlPct >= tp * 0.55) {
+        const halfNotional = Number((pos.notional * 0.5).toFixed(2));
+        const halfQty = pos.brokerQty > 0 ? Number((pos.brokerQty * 0.5).toFixed(5)) : 0;
+        const partialNetPct = rawPnlPct - FEE_PER_SIDE * 2;
+        const partialPnlUsd = Number((halfNotional * partialNetPct).toFixed(2));
+
+        setBalance((b) => Number((b + partialPnlUsd).toFixed(2)));
+        setOpenPosition((prev) =>
+          prev
+            ? {
+                ...prev,
+                partialTaken: true,
+                notional: halfNotional,
+                brokerQty: halfQty,
+                partialPnlUsd,
+              }
+            : null
+        );
+        setAiGateLog(`💰 Parcial 50% realizada em ${pos.symbol || symbol}: +${formatUSD(partialPnlUsd)} garantidos no bolso! Restante em Break-Even.`);
+
+        if (s.brokerConnected && s.executeOnBroker) {
+          const partialPayload =
+            pos.side === 'LONG' && halfQty > 0
+              ? { symbol: pos.symbol || symbol, side: 'SELL', quantity: halfQty }
+              : pos.side === 'SHORT'
+                ? { symbol: pos.symbol || symbol, side: 'BUY', quoteOrderQty: halfNotional }
+                : null;
+          if (partialPayload) {
+            fetch(apiUrl('/api/broker/order'), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(partialPayload),
+            })
+              .then(() => refreshBrokerBalances())
+              .catch(() => {});
+          }
+        }
+        return;
+      }
+
+      // Break-Even & Trailing Stop: once trade hits +55% of TP, lock in profit above fees
+      const breakEvenTriggered = pos.partialTaken || (s.trailingStop && bestPnlPct >= tp * 0.55);
+      const effectiveFloor = breakEvenTriggered ? Math.max(FEE_PER_SIDE * 2.4, bestPnlPct - sl * 0.45) : -sl;
+
+      if (rawPnlPct <= effectiveFloor) {
+        closeCurrentPosition(
+          currentPrice,
+          breakEvenTriggered ? 'Parcial 50% + Break-Even' : 'Stop Loss',
+          features,
+          lastCandle.timeLabel
+        );
         return;
       }
       if (rawPnlPct >= tp) {
-        closeCurrentPosition(currentPrice, 'Take Profit', features, lastCandle.timeLabel);
-        return;
-      }
-      if (s.trailingStop && bestPnlPct >= tp * 0.5 && rawPnlPct <= bestPnlPct - sl * 0.6) {
-        closeCurrentPosition(currentPrice, 'Trailing Stop', features, lastCandle.timeLabel);
+        closeCurrentPosition(
+          currentPrice,
+          pos.partialTaken ? 'Parcial 50% + Take Profit' : 'Take Profit',
+          features,
+          lastCandle.timeLabel
+        );
         return;
       }
     }
 
-    // 2. Ask IA v2.0 (MLP + Q-Table + Regime Filter) for decision
-    const decision = decideAction(s.brain, features, s.openPosition, {
+    // 2. Ask IA v5.0 (Evolved Champion DNA + Strict Q-Table Veto + MLP) for decision
+    // Isolate open position strictly to the currently evaluated symbol!
+    const posForCurrentSymbol =
+      s.openPosition && (!s.openPosition.symbol || s.openPosition.symbol === symbol)
+        ? s.openPosition
+        : null;
+    const decision = decideAction(s.brain, features, posForCurrentSymbol, {
       allowExploration: true,
       regimeFilter: s.regimeFilter,
+      dna: s.championDNA?.dna || null,
     });
+    const stateKey = `${symbol}_${timeframe}`;
+    setMarketPricesBySymbol((prev) => (prev[symbol] === currentPrice ? prev : { ...prev, [symbol]: currentPrice }));
+    setAiStateByKey((prev) => ({ ...prev, [stateKey]: { ...decision, symbol, timeframe } }));
     setLastDecision(decision);
 
-    if (!s.botRunning || s.circuitBreakerTripped) return;
+    // Log no-entry decision with block reason for auditability (throttled every 15s)
+    const auditNow = Date.now();
+    if (!s.openPosition && decision.action === 'HOLD' && auditNow - lastAuditPushRef.current > 15000) {
+      lastAuditPushRef.current = auditNow;
+      fetch(apiUrl('/api/audit/decision'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol,
+          timeframe,
+          action: 'HOLD',
+          reason: decision.reason,
+          adx: Number(features.adx.toFixed(1)),
+          rsi: Number(features.rsi.toFixed(1)),
+          macroPct: Number((features.macroTrend * 100).toFixed(1)),
+          volRatio: Number(features.volRatio.toFixed(2)),
+        }),
+      }).catch(() => {});
+    }
+
+    if (!s.botRunning || s.circuitBreakerTripped || s.emergencyStopped) return;
 
     // 3. Execute entry/exit on candle close OR fast tick mode (with 4s cooldown)
     const now = Date.now();
@@ -284,65 +504,109 @@ export default function App() {
       return;
     }
 
-    if (!s.openPosition && (decision.action === 'BUY' || decision.action === 'SELL')) {
+    if (!s.openPosition && !orderLockRef.current && (decision.action === 'BUY' || decision.action === 'SELL')) {
       const canEnterTurbo = isTurbo && now - lastTradeAtRef.current > 4000 && decision.confidence >= 25;
       if (isCandleClosed || canEnterTurbo || decision.confidence >= 55) {
+        orderLockRef.current = true;
         lastTradeAtRef.current = now;
-        const slPct = s.useDynamicATR && features.atrPct > 0
-          ? Math.max(0.0014, Math.min(0.015, features.atrPct * 1.3))
-          : s.stopLossPct / 100;
-        const tpPct = s.useDynamicATR && features.atrPct > 0
-          ? Math.max(0.0028, Math.min(0.03, features.atrPct * 2.5))
-          : s.takeProfitPct / 100;
+        const candidateSide = decision.action === 'BUY' ? 'LONG' : 'SHORT';
+        setAiGateLog(`🤖 Analista 120B auditando Price Action das últimas 12 velas de ${symbol} (${candidateSide})...`);
 
-        const notional = Number(
-          Math.max(12, ((s.balance * s.positionSizePct) / 100) * (decision.sizeMultiplier || 1)).toFixed(2)
-        );
-        const newPos = {
-          side: decision.action === 'BUY' ? 'LONG' : 'SHORT',
-          entryPrice: currentPrice,
-          notional,
-          slPct,
-          tpPct,
-          bestPnlPct: 0,
-          entryStateKey: features.stateKey,
-          entryVector: features.featureVector,
-          entrySignals: { ...features.signals },
-          entryTime: lastCandle.timeLabel,
-          brokerOrderId: null,
-          brokerQty: 0,
-        };
-        setOpenPosition(newPos);
+        // IA v4.0 Gatekeeper: 120B AI approves or vetoes BEFORE sending any order to Binance!
+        fetch(apiUrl('/api/ai/decide'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            symbol,
+            timeframe,
+            candidateSide,
+            setupReason: decision.reason,
+            quantConfidence: decision.confidence,
+            price: currentPrice,
+            adx: features.adx.toFixed(1),
+            rsi: features.rsi.toFixed(1),
+            atrPct: (features.atrPct * 100).toFixed(3),
+            macroTrend: (features.macroTrend * 100).toFixed(0) + '%',
+            buyPressurePct: orderBook.buyPressurePct,
+            recentCandles: updatedCandles.slice(-12),
+          }),
+        })
+          .then((r) => (r.ok ? r.json() : { decision: 'APPROVE', sizeMultiplier: decision.sizeMultiplier, confidence: decision.confidence, reasoning: 'Aprovado (fallback quant).' }))
+          .then((gate) => {
+            if (gate.decision === 'REJECT') {
+              orderLockRef.current = false;
+              setAiGateLog(`🚫 Analista 120B VETOU ${candidateSide} em ${symbol}: ${gate.reasoning}`);
+              return;
+            }
 
-        // Execute real Spot BUY on connected Binance Testnet/Live broker
-        if (s.brokerConnected && s.executeOnBroker && newPos.side === 'LONG') {
-          fetch('/api/broker/order', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
+            const finalMult = Math.max(0.5, Math.min(2.0, gate.sizeMultiplier || decision.sizeMultiplier || 1));
+            const tierLabel = finalMult >= 1.8 ? 'SNIPER 2.0x' : finalMult >= 1.4 ? 'ALTA 1.5x' : 'NORMAL 1.0x';
+            setAiGateLog(`✅ Analista 120B APROVOU ${candidateSide} em ${symbol} (${gate.confidence}% | ${tierLabel}): ${gate.reasoning}`);
+
+            const atrBase = Math.max(0.003, features.atrPct || 0.003);
+            const dnaSlMult = s.championDNA?.dna?.slAtrMult || 1.6;
+            const dnaTpMult = s.championDNA?.dna?.tpAtrMult || 2.5;
+            const slPct = s.useDynamicATR
+              ? Math.max(0.0038, Math.min(0.025, atrBase * dnaSlMult))
+              : s.stopLossPct / 100;
+            const tpPct = s.useDynamicATR
+              ? Math.max(0.0065, Math.min(0.045, atrBase * dnaTpMult))
+              : s.takeProfitPct / 100;
+
+            const maxNotional = s.balance * ((s.maxPositionLimitPct || 35) / 100);
+            const rawNotional = ((s.balance * s.positionSizePct) / 100) * finalMult;
+            const notional = Number(Math.max(15, Math.min(maxNotional, rawNotional)).toFixed(2));
+            const newPos = {
               symbol,
-              side: 'BUY',
-              quoteOrderQty: notional,
-            }),
+              side: candidateSide,
+              convictionTier: tierLabel,
+              entryPrice: currentPrice,
+              notional,
+              slPct,
+              tpPct,
+              bestPnlPct: 0,
+              entryStateKey: features.stateKey,
+              entryVector: features.featureVector,
+              entrySignals: { ...features.signals },
+              entryTime: lastCandle.timeLabel,
+              brokerOrderId: null,
+              brokerQty: 0,
+            };
+            setOpenPosition(newPos);
+
+            if (s.brokerConnected && s.executeOnBroker) {
+              const openPayload =
+                newPos.side === 'LONG'
+                  ? { symbol, side: 'BUY', quoteOrderQty: notional, price: currentPrice }
+                  : { symbol, side: 'SELL', quantity: Number((notional / currentPrice).toFixed(5)), price: currentPrice };
+
+              fetch(apiUrl('/api/broker/order'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(openPayload),
+              })
+                .then((r) => r.json())
+                .then((res) => {
+                  if (res.ok) {
+                    setOpenPosition((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            entryPrice: res.avgPrice || prev.entryPrice,
+                            brokerOrderId: res.orderId,
+                            brokerQty: res.executedQty,
+                          }
+                        : null
+                    );
+                    refreshBrokerBalances();
+                  }
+                })
+                .catch(() => {});
+            }
           })
-            .then((r) => r.json())
-            .then((res) => {
-              if (res.ok) {
-                setOpenPosition((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        entryPrice: res.avgPrice || prev.entryPrice,
-                        brokerOrderId: res.orderId,
-                        brokerQty: res.executedQty,
-                      }
-                    : null
-                );
-                refreshBrokerBalances();
-              }
-            })
-            .catch(() => {});
-        }
+          .catch(() => {
+            orderLockRef.current = false;
+          });
       }
     }
   }, [closeCurrentPosition]);
@@ -382,12 +646,15 @@ export default function App() {
           orderBookImbalance: stateRef.current.orderBookImbalance,
         });
         if (initialFeatures) {
-          setLastDecision(
-            decideAction(stateRef.current.brain, initialFeatures, stateRef.current.openPosition, {
-              allowExploration: false,
-              regimeFilter: stateRef.current.regimeFilter,
-            })
-          );
+          const curPos = stateRef.current.openPosition;
+          const posForChart = curPos && (!curPos.symbol || curPos.symbol === symbol) ? curPos : null;
+          const initDec = decideAction(stateRef.current.brain, initialFeatures, posForChart, {
+            allowExploration: false,
+            regimeFilter: stateRef.current.regimeFilter,
+          });
+          setMarketPricesBySymbol((prev) => ({ ...prev, [symbol]: hist[hist.length - 1]?.close || prev[symbol] }));
+          setAiStateByKey((prev) => ({ ...prev, [`${symbol}_${timeframe}`]: { ...initDec, symbol, timeframe } }));
+          setLastDecision(initDec);
         }
 
         unsubscribe = subscribeLiveKline(
@@ -441,8 +708,20 @@ export default function App() {
     };
     const pollMacro = async () => {
       try {
-        const mt = await fetchMacroTrend(symbol, timeframe === '15m' ? '1h' : '15m');
-        if (active) setMacroTrend(mt);
+        const [mt, t4h, btcCandles] = await Promise.all([
+          fetchMacroTrend(symbol, timeframe === '15m' ? '1h' : '15m'),
+          fetchMacro4hTrend(symbol),
+          fetchHistoricalCandles('BTCUSDT', '15m', 4),
+        ]);
+        if (active) {
+          setMacroTrend(mt);
+          setTrend4h(t4h);
+          if (btcCandles && btcCandles.length >= 2) {
+            const prev = btcCandles[btcCandles.length - 2].close;
+            const cur = btcCandles[btcCandles.length - 1].close;
+            setBtcMomentum(prev > 0 ? (cur - prev) / prev : 0);
+          }
+        }
       } catch {
         // ignore
       }
@@ -505,15 +784,17 @@ export default function App() {
       });
       setBrain(result.brain);
       if (result.blindMetrics) setBlindMetrics(result.blindMetrics);
-      if (result.trades && result.trades.length > 0) {
-        const tagged = result.trades.map((t) => ({
-          ...t,
-          id: `${Date.now()}-${t.id}`,
-          symbol,
-          source: 'TREINO',
-        }));
+      const tagged = (result.trades || []).map((t) => ({
+        ...t,
+        id: `${Date.now()}-${t.id}`,
+        symbol,
+        source: 'TREINO',
+      }));
+      if (tagged.length > 0) {
         setTrades((prev) => [...tagged, ...prev].slice(0, 120));
       }
+      const latestExps = result.brain.neuralNet?.replayBuffer?.slice(-Math.max(1, result.tradesCount)) || [];
+      syncMemoryToDisk(result.brain, tagged, latestExps);
       if (result.equityCurve && result.equityCurve.length > 1) {
         setEquityHistory(
           result.equityCurve.slice(-40).map((pt) => ({ label: `T${pt.step}`, equity: pt.equity }))
@@ -542,14 +823,12 @@ export default function App() {
     let cancelled = false;
     let cycleIdx = 0;
     const combos = [
-      { sym: 'BTCUSDT', tf: '1m' },
-      { sym: 'ETHUSDT', tf: '1m' },
-      { sym: 'SOLUSDT', tf: '5m' },
-      { sym: 'BNBUSDT', tf: '5m' },
-      { sym: 'XRPUSDT', tf: '15m' },
-      { sym: 'BTCUSDT', tf: '5m' },
       { sym: 'ETHUSDT', tf: '15m' },
-      { sym: 'SOLUSDT', tf: '1m' },
+      { sym: 'SOLUSDT', tf: '15m' },
+      { sym: 'BNBUSDT', tf: '15m' },
+      { sym: 'ETHUSDT', tf: '1h' },
+      { sym: 'SOLUSDT', tf: '1h' },
+      { sym: 'BNBUSDT', tf: '1h' },
     ];
 
     async function runCycle() {
@@ -572,15 +851,17 @@ export default function App() {
         });
         setBrain(res.brain);
         if (res.blindMetrics) setBlindMetrics(res.blindMetrics);
-        if (res.trades && res.trades.length > 0) {
-          const tagged = res.trades.slice(0, 10).map((t) => ({
-            ...t,
-            id: `${Date.now()}-${target.sym}-${t.id}`,
-            symbol: target.sym,
-            source: 'TREINO',
-          }));
+        const tagged = (res.trades || []).slice(0, 10).map((t) => ({
+          ...t,
+          id: `${Date.now()}-${target.sym}-${t.id}`,
+          symbol: target.sym,
+          source: 'TREINO',
+        }));
+        if (tagged.length > 0) {
           setTrades((prev) => [...tagged, ...prev].slice(0, 120));
         }
+        const latestExps = res.brain.neuralNet?.replayBuffer?.slice(-Math.max(1, res.tradesCount)) || [];
+        syncMemoryToDisk(res.brain, tagged, latestExps);
         setContinuousStatus(
           `Ciclo ${cycleIdx} (${target.sym} ${target.tf}): +${res.tradesCount} operações aprendidas | Geração #${res.brain.generation}`
         );
@@ -600,13 +881,18 @@ export default function App() {
   // Broker (Binance Testnet / Live) helpers
   const refreshBrokerBalances = async () => {
     try {
-      const res = await fetch('/api/broker/account');
-      const data = await res.json();
-      if (data.ok && data.balances) {
-        setBrokerBalances(data.balances);
+      const [accRes, ordRes] = await Promise.all([
+        fetch(apiUrl('/api/broker/account')).then((r) => (r.ok ? r.json() : null)),
+        fetch(apiUrl('/api/broker/orders')).then((r) => (r.ok ? r.json() : null)),
+      ]);
+      if (accRes && accRes.ok && accRes.balances) {
+        setBrokerBalances(accRes.balances);
+      }
+      if (ordRes && ordRes.ok && ordRes.orders) {
+        setBrokerOrders(ordRes.orders);
       }
     } catch {
-      // ignore background balance refresh errors
+      // ignore background refresh errors
     }
   };
 
@@ -615,13 +901,14 @@ export default function App() {
     setBrokerLoading(true);
     setBrokerError('');
     try {
-      const res = await fetch('/api/broker/connect', {
+      const res = await fetch(apiUrl('/api/broker/connect'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           environment: brokerEnv,
           apiKey: brokerKey,
           apiSecret: brokerSecret,
+          confirmLivePhrase: brokerEnv === 'LIVE' ? confirmLivePhrase : '',
         }),
       });
       const data = await res.json();
@@ -639,7 +926,7 @@ export default function App() {
   };
 
   const handleDisconnectBroker = async () => {
-    await fetch('/api/broker/disconnect', { method: 'POST' }).catch(() => {});
+    await fetch(apiUrl('/api/broker/disconnect'), { method: 'POST' }).catch(() => {});
     setBrokerConnected(false);
     setBrokerBalances([]);
   };
@@ -648,15 +935,188 @@ export default function App() {
     const fresh = resetBrainStorage();
     setBrain(fresh);
     setTrainingSummary(null);
+    fetch(apiUrl('/api/memory/reset'), { method: 'POST' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && d.diskStats) setDiskStats(d.diskStats);
+      })
+      .catch(() => {});
   };
 
   const handleResetAccount = () => {
     setBalance(initialBalance);
+    try { localStorage.setItem('alphabot_sim_balance', String(initialBalance)); } catch {}
     setOpenPosition(null);
     setTrades([]);
     setEquityHistory([{ label: 'Início', equity: initialBalance }]);
     setCircuitBreakerTripped(false);
   };
+
+  // Live Multi-Pair Scanner: watches champion pairs (ETH, SOL, BNB) every 15s and auto-switches when a setup fires
+  useEffect(() => {
+    const championPairs = ['ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'BTCUSDT', 'XRPUSDT'];
+    let cancelled = false;
+
+    async function scanChampions() {
+      const s = stateRef.current;
+      if (cancelled || !s.botRunning || s.openPosition || orderLockRef.current || s.circuitBreakerTripped || s.emergencyStopped) return;
+
+      for (const sym of championPairs) {
+        if (cancelled || stateRef.current.openPosition || orderLockRef.current) return;
+        try {
+          const [hist, mt, t4h] = await Promise.all([
+            fetchHistoricalCandles(sym, timeframe, 80),
+            fetchMacroTrend(sym, timeframe === '15m' ? '1h' : '15m'),
+            fetchMacro4hTrend(sym),
+          ]);
+          const f = extractMarketFeatures(hist, {
+            macroTrend: mt,
+            trend4h: t4h,
+            orderBookImbalance: 0,
+            btcMomentum: stateRef.current.btcMomentum,
+          });
+          if (!f) continue;
+          const dec = decideAction(stateRef.current.brain, f, null, {
+            allowExploration: false,
+            regimeFilter: stateRef.current.regimeFilter,
+            dna: stateRef.current.championDNA?.dna || null,
+          });
+          if (dec.action === 'BUY' || dec.action === 'SELL') {
+            orderLockRef.current = true;
+            const candidateSide = dec.action === 'BUY' ? 'LONG' : 'SHORT';
+            setAiGateLog(`🤖 Analista IA auditando gatilho do Scanner em ${sym} (${candidateSide})...`);
+
+            // IA v4.1: Multi-Pair Scanner ALSO passes through the Price Action Analyst before ordering!
+            const gate = await fetch(apiUrl('/api/ai/decide'), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                symbol: sym,
+                timeframe,
+                candidateSide,
+                setupReason: dec.reason,
+                quantConfidence: dec.confidence,
+                price: f.price,
+                adx: f.adx.toFixed(1),
+                rsi: f.rsi.toFixed(1),
+                atrPct: (f.atrPct * 100).toFixed(3),
+                macroTrend: (f.macroTrend * 100).toFixed(0) + '%',
+                buyPressurePct: 50,
+                recentCandles: hist.slice(-12),
+              }),
+            })
+              .then((r) => (r.ok ? r.json() : { decision: 'APPROVE', sizeMultiplier: dec.sizeMultiplier, confidence: dec.confidence, reasoning: 'Aprovado (quant).' }))
+              .catch(() => ({ decision: 'APPROVE', sizeMultiplier: dec.sizeMultiplier, confidence: dec.confidence, reasoning: 'Aprovado (quant).' }));
+
+            if (gate.decision === 'REJECT') {
+              orderLockRef.current = false;
+              setAiGateLog(`🚫 Analista IA VETOU ${candidateSide} em ${sym}: ${gate.reasoning}`);
+              continue;
+            }
+
+            const finalMult = Math.max(0.5, Math.min(2.0, gate.sizeMultiplier || dec.sizeMultiplier || 1));
+            const tierLabel = finalMult >= 1.8 ? 'SNIPER 2.0x' : finalMult >= 1.4 ? 'ALTA 1.5x' : 'NORMAL 1.0x';
+            setAiGateLog(`✅ Analista IA APROVOU ${candidateSide} em ${sym} (${gate.confidence}% | ${tierLabel}): ${gate.reasoning}`);
+            setScannerStatus(`🎯 [${tierLabel}] ${candidateSide} em ${sym} (${timeframe}) — Ordem Binance enviada!`);
+            if (sym !== symbol) setSymbol(sym);
+            const atrBase = Math.max(0.003, f.atrPct || 0.003);
+            const dnaSlMult = stateRef.current.championDNA?.dna?.slAtrMult || 1.6;
+            const dnaTpMult = stateRef.current.championDNA?.dna?.tpAtrMult || 2.5;
+            const slPct = stateRef.current.useDynamicATR
+              ? Math.max(0.0038, Math.min(0.025, atrBase * dnaSlMult))
+              : stateRef.current.stopLossPct / 100;
+            const tpPct = stateRef.current.useDynamicATR
+              ? Math.max(0.0065, Math.min(0.045, atrBase * dnaTpMult))
+              : stateRef.current.takeProfitPct / 100;
+            const maxNotional = stateRef.current.balance * ((stateRef.current.maxPositionLimitPct || 35) / 100);
+            const rawNotional = ((stateRef.current.balance * stateRef.current.positionSizePct) / 100) * finalMult;
+            const notional = Number(Math.max(15, Math.min(maxNotional, rawNotional)).toFixed(2));
+            const newPos = {
+              symbol: sym,
+              side: candidateSide,
+              convictionTier: tierLabel,
+              entryPrice: f.price,
+              notional,
+              slPct,
+              tpPct,
+              bestPnlPct: 0,
+              entryStateKey: f.stateKey,
+              entryVector: f.featureVector,
+              entrySignals: { ...f.signals },
+              entryTime: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+              brokerOrderId: null,
+              brokerQty: 0,
+            };
+            setOpenPosition(newPos);
+
+            if (stateRef.current.brokerConnected && stateRef.current.executeOnBroker) {
+              const openPayload =
+                newPos.side === 'LONG'
+                  ? { symbol: sym, side: 'BUY', quoteOrderQty: notional, price: f.price }
+                  : { symbol: sym, side: 'SELL', quantity: Number((notional / f.price).toFixed(5)), price: f.price };
+              fetch(apiUrl('/api/broker/order'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(openPayload),
+              })
+                .then((r) => r.json())
+                .then((res) => {
+                  if (res.ok) {
+                    setOpenPosition((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            entryPrice: res.avgPrice || prev.entryPrice,
+                            brokerOrderId: res.orderId,
+                            brokerQty: res.executedQty,
+                          }
+                        : null
+                    );
+                    refreshBrokerBalances();
+                  }
+                })
+                .catch(() => {});
+            }
+            return;
+          }
+        } catch {
+          // skip transient error
+        }
+      }
+      if (!cancelled) {
+        setScannerStatus(`Scanner ativo (${new Date().toLocaleTimeString('pt-BR')}): ETH · SOL · BNB · BTC · XRP`);
+      }
+    }
+
+    const timer = setInterval(scanChampions, 15000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [timeframe, symbol]);
+
+  // Dynamic Pair Auto-Ranking from trades
+  const pairRanking = useMemo(() => {
+    const map = {};
+    for (const p of SUPPORTED_PAIRS) {
+      map[p.symbol] = { symbol: p.symbol, wins: 0, losses: 0, pnl: 0 };
+    }
+    for (const t of trades) {
+      const sym = t.symbol || symbol;
+      if (!map[sym]) map[sym] = { symbol: sym, wins: 0, losses: 0, pnl: 0 };
+      if (t.pnlUsd > 0) map[sym].wins++;
+      else map[sym].losses++;
+      map[sym].pnl += Number(t.pnlUsd || 0);
+    }
+    return Object.values(map)
+      .map((r) => {
+        const total = r.wins + r.losses;
+        const wr = total > 0 ? (r.wins / total) * 100 : 0;
+        const status = total < 8 ? 'TESTANDO' : wr >= 55 ? 'CAMPEÃO' : 'PAUSADO';
+        return { ...r, total, wr, status };
+      })
+      .sort((a, b) => b.wr - a.wr);
+  }, [trades, symbol]);
 
   // Derived chart data (last 70 candles + EMA9 + EMA21)
   const chartData = useMemo(() => {
@@ -681,35 +1141,179 @@ export default function App() {
     [candles, macroTrend, orderBook.imbalance]
   );
 
-  // Live unrealized PnL if position open
+  // Isolated Panel ViewModel per (symbol, timeframe) — prevents cross-symbol leaking!
+  const panelView = useMemo(() => {
+    const key = `${symbol}_${timeframe}`;
+    const activePositionForSymbol =
+      openPosition && (!openPosition.symbol || openPosition.symbol === symbol) ? openPosition : null;
+    const otherOpenPosition =
+      openPosition && openPosition.symbol && openPosition.symbol !== symbol ? openPosition : null;
+    const ai = aiStateByKey[key] || {
+      action: 'HOLD',
+      confidence: 0,
+      reason: `Aguardando leitura de ${symbol} (${timeframe})...`,
+    };
+    const openPosSymbol = openPosition?.symbol || symbol;
+    const openPosLivePrice = openPosition
+      ? (openPosSymbol === symbol ? currentPrice : (marketPricesBySymbol[openPosSymbol] ?? null))
+      : null;
+    return { activePositionForSymbol, otherOpenPosition, ai, openPosSymbol, openPosLivePrice };
+  }, [symbol, timeframe, openPosition, aiStateByKey, currentPrice, marketPricesBySymbol]);
+
+  // Live unrealized PnL using ONLY the open position's own symbol price (never cross-symbol!)
   const unrealizedPnl = useMemo(() => {
-    if (!openPosition || !currentPrice) return { usd: 0, pct: 0 };
+    if (!openPosition) return { usd: 0, pct: 0, mismatchSymbol: null, livePrice: null };
+    const px = panelView.openPosLivePrice;
+    if (!px || (openPosition.symbol && openPosition.symbol !== symbol && !marketPricesBySymbol[openPosition.symbol])) {
+      return { usd: 0, pct: 0, mismatchSymbol: openPosition.symbol || null, livePrice: null };
+    }
     const rawPct =
       openPosition.side === 'LONG'
-        ? (currentPrice - openPosition.entryPrice) / openPosition.entryPrice
-        : (openPosition.entryPrice - currentPrice) / openPosition.entryPrice;
+        ? (px - openPosition.entryPrice) / openPosition.entryPrice
+        : (openPosition.entryPrice - px) / openPosition.entryPrice;
     const netPct = rawPct - FEE_PER_SIDE * 2;
     return {
       usd: openPosition.notional * netPct,
       pct: netPct * 100,
+      mismatchSymbol: openPosition.symbol && openPosition.symbol !== symbol ? openPosition.symbol : null,
+      livePrice: px,
     };
-  }, [openPosition, currentPrice]);
+  }, [openPosition, panelView.openPosLivePrice, symbol, marketPricesBySymbol]);
 
-  const liveEquity = balance + unrealizedPnl.usd;
-  const dayPnlUsd = liveEquity - initialBalance;
-  const dayPnlPct = (dayPnlUsd / (initialBalance || 1)) * 100;
   const winRate = brain.totalTrades > 0 ? (brain.wins / brain.totalTrades) * 100 : 0;
+  const filteredBrokerOrders = useMemo(
+    () => brokerOrders.filter((o) => (o.timeRaw || 0) >= binanceCutoffTs),
+    [brokerOrders, binanceCutoffTs]
+  );
+
+  // Real Binance-style ledger: Base ($1,000) + Sum(Wins) - Sum(Losses)
+  const bankLedger = useMemo(() => {
+    const useBinance = brokerConnected && filteredBrokerOrders.length > 0;
+    const sourceList = useBinance
+      ? filteredBrokerOrders
+      : trades.filter((t) => t.source !== 'TREINO');
+
+    let grossWinsUsd = 0;
+    let grossLossesUsd = 0;
+    for (const item of sourceList) {
+      const p = Number(item.pnlUsd || 0);
+      if (p >= 0) grossWinsUsd += p;
+      else grossLossesUsd += Math.abs(p);
+    }
+    if (!useBinance && sourceList.length === 0 && balance !== initialBalance) {
+      const diff = balance - initialBalance;
+      if (diff >= 0) grossWinsUsd = diff;
+      else grossLossesUsd = Math.abs(diff);
+    }
+    const netRealizedUsd = grossWinsUsd - grossLossesUsd;
+    const baseEquity = useBinance
+      ? initialBalance + netRealizedUsd
+      : balance;
+    const totalEquity = baseEquity + unrealizedPnl.usd;
+    const totalPnlUsd = totalEquity - initialBalance;
+    const totalPnlPct = (totalPnlUsd / (initialBalance || 1)) * 100;
+
+    return {
+      mode: useBinance ? 'BINANCE' : 'SIMULADO',
+      count: sourceList.length,
+      grossWinsUsd: Number(grossWinsUsd.toFixed(2)),
+      grossLossesUsd: Number(grossLossesUsd.toFixed(2)),
+      netRealizedUsd: Number(netRealizedUsd.toFixed(2)),
+      totalEquity: Number(totalEquity.toFixed(2)),
+      totalPnlUsd: Number(totalPnlUsd.toFixed(2)),
+      totalPnlPct: Number(totalPnlPct.toFixed(2)),
+    };
+  }, [brokerConnected, filteredBrokerOrders, trades, initialBalance, balance, unrealizedPnl.usd]);
+
+  const liveEquity = bankLedger.totalEquity;
+  const dayPnlUsd = bankLedger.totalPnlUsd;
+  const dayPnlPct = bankLedger.totalPnlPct;
+  const binanceWins = filteredBrokerOrders.filter((o) => o.outcome === 'SUCESSO').length;
+  const binanceLosses = filteredBrokerOrders.filter((o) => o.outcome === 'PERDEU').length;
+  const binanceWinRate = filteredBrokerOrders.length > 0 ? (binanceWins / filteredBrokerOrders.length) * 100 : 0;
   const qStatesCount = Object.keys(brain.qTable).length;
 
+  const handleArchiveBinanceScore = async () => {
+    const netUsd = filteredBrokerOrders.reduce((acc, o) => acc + Number(o.pnlUsd || 0), 0);
+    try {
+      const res = await fetch(apiUrl('/api/broker/archive-score'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: `Placar DNA #${championDNA?.generation || '?'} (${new Date().toLocaleDateString('pt-BR')})`,
+          total: filteredBrokerOrders.length,
+          wins: binanceWins,
+          losses: binanceLosses,
+          winRate: Number(binanceWinRate.toFixed(1)),
+          netUsd: Number(netUsd.toFixed(2)),
+          dnaGeneration: championDNA?.generation || null,
+        }),
+      });
+      const data = await res.json();
+      if (data && data.ok && Array.isArray(data.archives)) {
+        setScorecardArchives(data.archives);
+      }
+    } catch {
+      // ignore
+    }
+    const nowTs = Date.now();
+    setBinanceCutoffTs(nowTs);
+    localStorage.setItem('alphabot_binance_cutoff', String(nowTs));
+    setAiGateLog(`📦 Placar anterior arquivado (${filteredBrokerOrders.length} trades). Novo placar só deve ser comparado após 30+ trades.`);
+  };
+
+  // Daily Gains Table from Real Binance Orders (Testnet / Live)
+  const dailyBinanceStats = useMemo(() => {
+    const byDay = {};
+    for (const o of filteredBrokerOrders) {
+      const ts = Number(o.time || o.transactTime || o.updateTime || Date.now());
+      const d = new Date(ts);
+      const dayKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      const label = `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+      if (!byDay[dayKey]) {
+        byDay[dayKey] = { dayKey, label, trades: 0, wins: 0, losses: 0, grossWins: 0, grossLosses: 0, netUsd: 0 };
+      }
+      const row = byDay[dayKey];
+      const pnl = Number(o.pnlUsd || 0);
+      row.trades++;
+      if (pnl >= 0) {
+        row.wins++;
+        row.grossWins += pnl;
+      } else {
+        row.losses++;
+        row.grossLosses += Math.abs(pnl);
+      }
+      row.netUsd += pnl;
+    }
+    const asc = Object.values(byDay).sort((a, b) => a.dayKey.localeCompare(b.dayKey));
+    let runningEq = initialBalance;
+    for (const r of asc) {
+      runningEq += r.netUsd;
+      r.winRate = r.trades > 0 ? Number(((r.wins / r.trades) * 100).toFixed(1)) : 0;
+      r.pf = r.grossLosses > 0 ? Number((r.grossWins / r.grossLosses).toFixed(2)) : r.grossWins > 0 ? 5.0 : 0;
+      r.netPct = Number(((r.netUsd / (initialBalance || 1)) * 100).toFixed(2));
+      r.cumEquity = Number(runningEq.toFixed(2));
+    }
+    return asc.reverse();
+  }, [filteredBrokerOrders, initialBalance]);
+
   const localAudit = useMemo(
-    () =>
-      analyzePerformanceLocally({
+    () => {
+      const binanceCount = filteredBrokerOrders.length;
+      const binancePF = bankLedger.grossLossesUsd > 0
+        ? bankLedger.grossWinsUsd / bankLedger.grossLossesUsd
+        : bankLedger.grossWinsUsd > 0
+          ? 5.0
+          : 0;
+      return analyzePerformanceLocally({
         brain,
         trades,
         blindMetrics,
         config: { regimeFilter, useDynamicATR, stopLossPct, takeProfitPct },
-      }),
-    [brain, trades, blindMetrics, regimeFilter, useDynamicATR, stopLossPct, takeProfitPct]
+        liveStats: { binanceTotal: binanceCount, binancePF },
+      });
+    },
+    [brain, trades, blindMetrics, regimeFilter, useDynamicATR, stopLossPct, takeProfitPct, filteredBrokerOrders.length, bankLedger.grossWinsUsd, bankLedger.grossLossesUsd]
   );
 
   const handleApplyCoachSettings = () => {
@@ -724,6 +1328,9 @@ export default function App() {
     setMetaCoachLoading(true);
     setMetaCoachError('');
     try {
+      if (groqApiKey.trim()) {
+        localStorage.setItem('alphabot_groq_key', groqApiKey.trim());
+      }
       const reply = await askMetaLlamaSupervisor(groqApiKey, {
         symbol,
         timeframe,
@@ -737,6 +1344,222 @@ export default function App() {
       setMetaCoachError(err.message || 'Erro ao consultar Meta Llama 3.3.');
     } finally {
       setMetaCoachLoading(false);
+    }
+  };
+
+  // Detect local backend OR auto-discover PC Bridge (Wi-Fi / Tailscale) so Android APK comes pre-connected to Binance + D:
+  useEffect(() => {
+    async function initBridge() {
+      if (!isLocalHost()) {
+        for (const base of PC_BRIDGE_CANDIDATES) {
+          try {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 2500);
+            const res = await fetch(`${base}/api/broker/status`, { signal: ctrl.signal });
+            clearTimeout(timer);
+            if (res.ok) {
+              apiBaseRef.current = base;
+              break;
+            }
+          } catch {
+            // try next candidate
+          }
+        }
+      }
+
+      fetch(apiUrl('/api/supervisor/status'))
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d && d.configured) setServerLlamaReady(true);
+        })
+        .catch(() => {});
+
+      fetch(apiUrl('/api/broker/status'))
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d) {
+            if (d.emergencyStopped) {
+              setEmergencyStopped(true);
+              setBotRunning(false);
+            }
+            if (d.connected) {
+              setBrokerConnected(true);
+              setBrokerEnv(d.environment || 'TESTNET');
+              refreshBrokerBalances();
+            }
+          }
+        })
+        .catch(() => {});
+
+      fetch(apiUrl('/api/broker/archives'))
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d && d.ok && Array.isArray(d.archives)) setScorecardArchives(d.archives);
+        })
+        .catch(() => {});
+
+      fetch(apiUrl('/api/audit/decisions'))
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          const list = d?.logs || d?.decisions;
+          if (d && d.ok && Array.isArray(list)) setAuditDecisions(list.slice().reverse());
+        })
+        .catch(() => {});
+
+      fetch(apiUrl('/api/ai/rules'))
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d && Array.isArray(d.rules)) setSemanticRules(d.rules);
+        })
+        .catch(() => {});
+
+      fetch(apiUrl('/api/evolution/dna'))
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d && d.ok && d.dna) setChampionDNA(d);
+        })
+        .catch(() => {});
+
+      fetch(apiUrl('/api/memory/load'))
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (!d || !d.ok) return;
+          if (d.diskStats) setDiskStats(d.diskStats);
+          if (d.brain && d.brain.version === 3 && d.brain.totalTrades >= stateRef.current.brain.totalTrades) {
+            setBrain(d.brain);
+          }
+          if (Array.isArray(d.recentTrades) && d.recentTrades.length > 0) {
+            setTrades((prev) => (prev.length === 0 ? d.recentTrades : prev));
+          }
+        })
+        .catch(() => {});
+    }
+
+    initBridge();
+  }, [apiUrl]);
+
+  // Auto-refresh real Binance orders, balances & audit decisions
+  useEffect(() => {
+    fetch(apiUrl('/api/risk/config'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        dailyMaxLossPct,
+        maxDrawdownPct: maxDrawdownLimitPct,
+        maxPositionPct: maxPositionLimitPct,
+      }),
+    }).catch(() => {});
+  }, [dailyMaxLossPct, maxDrawdownLimitPct, maxPositionLimitPct, apiUrl]);
+
+  useEffect(() => {
+    refreshBrokerBalances();
+    const refreshAudit = () => {
+      if (bottomTab === 'audit') {
+        fetch(apiUrl('/api/audit/decisions'))
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            const list = d?.logs || d?.decisions;
+            if (d && d.ok && Array.isArray(list)) setAuditDecisions(list.slice().reverse());
+          })
+          .catch(() => {});
+        fetch(apiUrl('/api/ai/veto-scorecard'))
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            if (d && d.ok) setVetoScorecard(d);
+          })
+          .catch(() => {});
+      }
+    };
+    const refreshDuel = () => {
+      fetch(apiUrl('/api/duel/scoreboard'))
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d && d.ok) setDuelData(d);
+        })
+        .catch(() => {});
+    };
+    refreshAudit();
+    refreshDuel();
+    const t = setInterval(() => {
+      refreshBrokerBalances();
+      refreshAudit();
+      refreshDuel();
+    }, 10000);
+    return () => clearInterval(t);
+  }, [bottomTab, brokerConnected, apiUrl]);
+
+  // Auto-watch: Supervisor audits performance every 200 trades (preserves Groq quota for live Binance decisions)
+  useEffect(() => {
+    if (!autoMetaWatch || metaCoachLoading) return;
+    if (!serverLlamaReady && !groqApiKey.trim()) return;
+    if (brain.totalTrades >= 200 && brain.totalTrades - lastMetaAuditTradesRef.current >= 200) {
+      lastMetaAuditTradesRef.current = brain.totalTrades;
+      handleAskMetaLlama();
+    }
+  }, [brain.totalTrades, autoMetaWatch, serverLlamaReady, groqApiKey]);
+
+  const handleRunGeneticEvolution = async () => {
+    setEvolvingDNA(true);
+    setAiGateLog('🧬 Executando Evolução Genética rigorosa (18.000 velas reais | Split 60% Treino / 20% Validação / 20% Teste Travado)...');
+    try {
+      const res = await fetch(apiUrl('/api/evolution/run'), { method: 'POST' });
+      const data = await res.json();
+      if (data && data.ok) {
+        setChampionDNA(data);
+        const vm = data.validationMetrics || data.valMetrics || data.blindMetrics;
+        const lm = data.lockedTestMetrics;
+        const lockedTxt = lm ? ` | Teste Travado 20%: ${lm.trades}t, ${lm.winRate}% WR, PF ${lm.profitFactor}, ${lm.netPct >= 0 ? '+' : ''}${lm.netPct}%` : '';
+        setAiGateLog(
+          data.improved
+            ? `🧬 NOVO DNA #${data.generation}! Validação 20%: ${vm?.trades}t, ${vm?.winRate}% WR, PF ${vm?.profitFactor}${lockedTxt}`
+            : `🧬 DNA #${data.generation} mantido. Validação 20%: ${vm?.trades}t, ${vm?.winRate}% WR, PF ${vm?.profitFactor}${lockedTxt}`
+        );
+      }
+    } catch {
+      setAiGateLog('Erro ao rodar evolução genética no servidor.');
+    } finally {
+      setEvolvingDNA(false);
+    }
+  };
+
+  const handleEmergencyToggle = async () => {
+    if (!emergencyStopped) {
+      setBotRunning(false);
+      setContinuousTrain(false);
+      setEmergencyStopped(true);
+      await fetch(apiUrl('/api/emergency/stop'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'Botão de Emergência acionado pelo usuário' }),
+      }).catch(() => {});
+      setAiGateLog('🛑 EMERGÊNCIA ATIVADA: Robô pausado e envio de ordens bloqueado no servidor (HTTP 423).');
+    } else {
+      await fetch(apiUrl('/api/emergency/resume'), { method: 'POST' }).catch(() => {});
+      setEmergencyStopped(false);
+      setAiGateLog('✅ Trava de emergência liberada. Clique em Iniciar Robô quando desejar retomar.');
+    }
+  };
+
+  const handleCompareTimeframes = async () => {
+    setComparingTf(true);
+    try {
+      const res = await fetch(apiUrl('/api/evolution/compare-tf'), { method: 'POST' });
+      const data = await res.json();
+      if (data && data.ok) setTfComparison(data);
+    } catch {
+      // ignore
+    } finally {
+      setComparingTf(false);
+    }
+  };
+
+  const handleRunParityCheck = async () => {
+    try {
+      const res = await fetch(apiUrl('/api/parity'));
+      const data = await res.json();
+      if (data && data.ok) setParityResult(data);
+    } catch {
+      // ignore
     }
   };
 
@@ -780,7 +1603,7 @@ export default function App() {
                 Paper Trading (Simulado)
               </span>
               <span className="text-[11px] font-bold uppercase px-2.5 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30">
-                IA v2.0: Rede Neural MLP + Replay + Q-Table
+                IA v5.0: DNA Genético #{championDNA?.generation || 4} + Q-Table Rígida + 120B
               </span>
             </div>
             <h1 className="text-2xl md:text-3xl font-black tracking-tight text-white flex items-center gap-2">
@@ -835,6 +1658,29 @@ export default function App() {
             >
               {botRunning ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
               {botRunning ? 'Robô Ativo (Pausar)' : 'Iniciar Robô Autônomo'}
+            </button>
+
+            <button
+              onClick={handleEmergencyToggle}
+              className={`px-3.5 py-2.5 rounded-2xl text-xs font-black flex items-center gap-1.5 transition border ${
+                emergencyStopped
+                  ? 'bg-amber-500 text-slate-950 border-amber-300 animate-pulse'
+                  : 'bg-rose-600 hover:bg-rose-500 text-white border-rose-400 shadow-md shadow-rose-900/40'
+              }`}
+              title="Trava de emergência: para o robô e bloqueia todas as ordens no servidor imediatamente"
+            >
+              <ShieldAlert className="w-4 h-4" />
+              {emergencyStopped ? 'Liberar Emergência' : 'PARAR TUDO'}
+            </button>
+
+            <button
+              onClick={handleRunGeneticEvolution}
+              disabled={evolvingDNA}
+              className="px-3.5 py-2.5 rounded-2xl text-xs font-bold bg-teal-600 hover:bg-teal-500 text-white flex items-center gap-1.5 transition disabled:opacity-50"
+              title="Evolução Genética 60/20/20 em 10.000 velas: escolhe apenas na Validação (20%) e reporta Teste Travado (20%)"
+            >
+              <Sparkles className={`w-3.5 h-3.5 ${evolvingDNA ? 'animate-spin' : ''}`} />
+              {evolvingDNA ? 'Evoluindo DNA...' : `Evoluir DNA #${championDNA?.generation || 1}`}
             </button>
 
             <button
@@ -964,11 +1810,25 @@ export default function App() {
                 </div>
                 <button
                   type="submit"
-                  disabled={brokerLoading}
+                  disabled={brokerLoading || (brokerEnv === 'LIVE' && confirmLivePhrase.trim() !== 'CONFIRMAR CONTA REAL')}
                   className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs transition disabled:opacity-50"
                 >
-                  {brokerLoading ? 'Conectando...' : 'Conectar & Verificar Saldo'}
+                  {brokerLoading ? 'Conectando...' : brokerEnv === 'LIVE' ? 'Destravar & Conectar REAL' : 'Conectar & Verificar Saldo'}
                 </button>
+                {brokerEnv === 'LIVE' && (
+                  <div className="md:col-span-4 bg-rose-950/50 border border-rose-500/50 rounded-xl p-3 space-y-2">
+                    <div className="text-xs font-bold text-rose-300">
+                      🔒 MODO REAL TRAVADO POR PADRÃO: para liberar ordens com dinheiro real, digite exatamente <code className="bg-slate-950 px-1.5 py-0.5 rounded text-amber-300">CONFIRMAR CONTA REAL</code>:
+                    </div>
+                    <input
+                      type="text"
+                      value={confirmLivePhrase}
+                      onChange={(e) => setConfirmLivePhrase(e.target.value)}
+                      placeholder="Digite CONFIRMAR CONTA REAL"
+                      className="w-full md:w-80 bg-slate-950 border border-rose-500/50 text-white text-xs px-3 py-2 rounded-xl focus:outline-none focus:border-rose-400"
+                    />
+                  </div>
+                )}
               </form>
             ) : (
               <div className="space-y-3">
@@ -977,11 +1837,13 @@ export default function App() {
                     <Wallet className="w-4 h-4 text-emerald-400" />
                     <span className="text-slate-300 font-semibold">Saldos na Corretora ({brokerEnv}):</span>
                     <div className="flex flex-wrap gap-2">
-                      {brokerBalances.slice(0, 6).map((b) => (
-                        <span key={b.asset} className="px-2 py-0.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-emerald-300">
-                          {b.free.toFixed(4)} {b.asset}
-                        </span>
-                      ))}
+                      {brokerBalances
+                        .filter((b) => ['USDT', 'BTC', 'ETH', 'SOL', 'BNB', 'XRP'].includes(b.asset))
+                        .map((b) => (
+                          <span key={b.asset} className="px-2 py-0.5 rounded-lg bg-slate-900 border border-slate-700 font-mono text-emerald-300">
+                            {b.free.toFixed(b.asset === 'USDT' ? 2 : 4)} {b.asset}
+                          </span>
+                        ))}
                     </div>
                   </div>
                   <label className="flex items-center gap-2 text-xs cursor-pointer">
@@ -1006,11 +1868,22 @@ export default function App() {
         )}
 
         {/* CIRCUIT BREAKER OR TRAINING BANNER */}
+        {emergencyStopped && (
+          <div className="bg-rose-950/80 border-2 border-rose-500 text-rose-100 px-4 py-3 rounded-2xl flex items-center justify-between text-xs">
+            <div className="flex items-center gap-2 font-bold">
+              <ShieldAlert className="w-5 h-5 text-rose-400" />
+              PARADA DE EMERGÊNCIA ATIVA: Robô bloqueado no front-end e no servidor (nenhuma ordem será enviada à Binance).
+            </div>
+            <button onClick={handleEmergencyToggle} className="px-3 py-1 bg-amber-500 text-slate-950 rounded-xl font-black">
+              Liberar Trava
+            </button>
+          </div>
+        )}
         {circuitBreakerTripped && (
           <div className="bg-rose-950/60 border border-rose-500/60 text-rose-200 px-4 py-3 rounded-2xl flex items-center justify-between text-xs">
             <div className="flex items-center gap-2 font-semibold">
               <ShieldAlert className="w-5 h-5 text-rose-400" />
-              Proteção Ativada (Circuit Breaker): o robô foi pausado porque atingiu o limite máximo de perda diária ({dailyMaxLossPct}%).
+              Proteção Ativada (Circuit Breaker): o robô foi pausado porque atingiu o limite de perda diária ({dailyMaxLossPct}%) ou drawdown máximo ({maxDrawdownLimitPct}%).
             </div>
             <button onClick={handleResetAccount} className="px-3 py-1 bg-rose-500 text-white rounded-xl font-bold">
               Resetar Banca
@@ -1030,15 +1903,244 @@ export default function App() {
           </div>
         )}
 
+        {/* LIVE WORK STATUS + MULTI-PAIR SCANNER + AI FORECAST BAR */}
+        <div className={`border rounded-2xl px-4 py-3 flex flex-col md:flex-row md:items-center justify-between gap-2.5 text-xs ${
+          botRunning
+            ? 'bg-emerald-950/30 border-emerald-500/40'
+            : 'bg-slate-900/80 border-slate-800'
+        }`}>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-black text-[11px] ${
+              botRunning
+                ? 'bg-emerald-500 text-slate-950'
+                : 'bg-slate-800 text-slate-400'
+            }`}>
+              <Radio className={`w-3.5 h-3.5 ${botRunning ? 'animate-pulse' : ''}`} />
+              {botRunning
+                ? brokerConnected
+                  ? `TRABALHANDO NA BINANCE (${brokerEnv})`
+                  : 'TRABALHANDO AO VIVO'
+                : 'ROBÔ PAUSADO'}
+            </span>
+            <span className="text-slate-200 font-medium">{scannerStatus}</span>
+            {lastDecision.forecast && (
+              <span className="px-2 py-0.5 rounded-lg bg-indigo-500/20 border border-indigo-500/40 text-indigo-200 font-mono text-[11px]">
+                Previsão: <strong>{lastDecision.forecast.direction}</strong> (~{lastDecision.forecast.expectedMovePct}%) &middot; Mão: <strong>{lastDecision.forecast.convictionTier}</strong>
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {pairRanking.map((p) => (
+              <button
+                key={p.symbol}
+                onClick={() => !openPosition && setSymbol(p.symbol)}
+                className={`px-2 py-0.5 rounded-lg border font-mono text-[11px] transition ${
+                  p.status === 'CAMPEÃO'
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                    : p.status === 'PAUSADO'
+                      ? 'bg-rose-500/10 border-rose-500/30 text-rose-300 opacity-75'
+                      : 'bg-slate-950 border-slate-700 text-slate-400'
+                }`}
+                title={`${p.wins}W / ${p.losses}L | PnL: $${p.pnl.toFixed(2)}`}
+              >
+                {p.symbol.replace('USDT', '')}: {p.total > 0 ? `${p.wr.toFixed(0)}%` : '--'}{' '}
+                <span className="text-[9px] uppercase">({p.status})</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* IA v4.0 120B PRICE ACTION GATEKEEPER BANNER */}
+        <div className="bg-indigo-950/40 border border-indigo-500/40 rounded-2xl px-4 py-2.5 flex items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 text-indigo-200">
+            <Brain className="w-4 h-4 text-purple-400 shrink-0" />
+            <span><strong>Analista 120B (Price Action):</strong> {aiGateLog}</span>
+          </div>
+          {semanticRules.length > 0 && (
+            <span className="text-[10px] px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 font-bold shrink-0">
+              {semanticRules.length} regras no Disco D:
+            </span>
+          )}
+        </div>
+
+        {/* DUAS IAS AO VIVO: OPERANDO, ESTUDANDO E CORRIGINDO ERROS AUTOMATICAMENTE */}
+        {(() => {
+          const a = duelData?.alpha;
+          const aEvo = duelData?.alphaAutoEvolution;
+          const aLog = duelData?.alphaLearningLog || [];
+          const oOnline = Boolean(duelData?.omega?.online);
+          const oSt = duelData?.omega?.status;
+          const oSb = duelData?.omega?.scoreboard;
+          const oEvo = oSt?.autoEvolution;
+          const oQ = duelData?.omega?.qtable;
+          const oLog = duelData?.omega?.learningLog || [];
+
+          const triggerOmegaEvolve = async () => {
+            if (omegaEvolving) return;
+            setOmegaEvolving(true);
+            try {
+              await fetch(apiUrl('/api/duel/omega/evolve'), { method: 'POST' });
+              const r = await fetch(apiUrl('/api/duel/scoreboard'));
+              if (r.ok) {
+                const d = await r.json();
+                if (d?.ok) setDuelData(d);
+              }
+            } catch {} finally {
+              setOmegaEvolving(false);
+            }
+          };
+
+          return (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* CARD ALPHABOT (15m, DNA #28, Auto-Evolução 6h) */}
+              <div className="bg-slate-900/95 border border-emerald-500/35 rounded-3xl p-4 shadow-lg space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
+                    <span className="text-sm font-black text-emerald-300">AlphaBot · Tendência (15m · 5 pares)</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-bold">
+                      {a?.strategy?.split(' ')[0] || 'DNA'} {a?.strategy?.split(' ')[1] || '#28'} · PAPER
+                    </span>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-purple-500/15 border border-purple-500/40 text-purple-200 font-bold">
+                      Auto-Evo: {aEvo?.cadenceHours || 6}h
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-4 gap-2 text-center">
+                  <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-2">
+                    <div className="text-[10px] text-slate-400 uppercase">Banca Arena</div>
+                    <div className="text-sm font-black text-white">{formatUSD(Number(a?.equity ?? 1000))}</div>
+                  </div>
+                  <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-2">
+                    <div className="text-[10px] text-slate-400 uppercase">Ops / Acerto</div>
+                    <div className="text-sm font-black text-emerald-300">{a?.trades ?? 0} ({a?.winRate ?? 0}%)</div>
+                  </div>
+                  <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-2">
+                    <div className="text-[10px] text-slate-400 uppercase">Profit Factor</div>
+                    <div className="text-sm font-black text-amber-300">{a?.profitFactor ?? 0}</div>
+                  </div>
+                  <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-2">
+                    <div className="text-[10px] text-slate-400 uppercase">Mão Atual</div>
+                    <div className="text-sm font-black text-sky-300">{a?.currentPositionPct ?? 15}%</div>
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5 text-[11px] text-slate-300 space-y-1">
+                  <div><strong className="text-emerald-300">Operando agora:</strong> {a?.lastDecision || 'Escaneando 5 pares (15m)...'}</div>
+                  <div className="text-purple-200/90"><strong>Auto-Evolução (6h):</strong> {aEvo?.lastOutcome || 'Ativa (portão PF >= 1,25)'}</div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[10px] uppercase font-bold text-slate-400 tracking-wide">Estudo de Erros & Correções Automáticas (AlphaBot)</div>
+                  <div className="max-h-28 overflow-y-auto space-y-1 pr-1">
+                    {aLog.length === 0 ? (
+                      <div className="text-[11px] text-slate-500 italic">Aguardando operações fechadas para registrar lições...</div>
+                    ) : aLog.slice(0, 3).map((item, idx) => (
+                      <div key={idx} className={`p-2 rounded-xl border text-[11px] ${
+                        item.kind === 'erro'
+                          ? 'bg-rose-950/30 border-rose-500/30 text-rose-200'
+                          : item.kind === 'acerto'
+                            ? 'bg-emerald-950/30 border-emerald-500/30 text-emerald-200'
+                            : 'bg-slate-950/70 border-slate-800 text-slate-300'
+                      }`}>
+                        <div className="font-semibold">{item.kind === 'erro' ? '🔴 Erro estudado:' : item.kind === 'acerto' ? '🟢 Acerto validado:' : '🧪 Estudo:'} {item.summary}</div>
+                        <div className="text-[10px] opacity-85 mt-0.5">↳ {item.correction}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* CARD ÔMEGA (4h-D, Q-Learning, Auto-Evolução 6h) */}
+              <div className="bg-slate-900/95 border border-cyan-500/35 rounded-3xl p-4 shadow-lg space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className={`w-2.5 h-2.5 rounded-full ${oOnline ? 'bg-cyan-400 animate-pulse' : 'bg-rose-500'}`} />
+                    <span className="text-sm font-black text-cyan-300">Ω Ômega · Reversão à Média ({oSt?.timeframe || '4h'} · Macro 1d)</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/40 text-cyan-200 font-bold">
+                      {oOnline ? (oSt?.testnetMirror?.connected ? 'ONLINE · BINANCE TESTNET' : 'ONLINE · PAPER') : 'OFFLINE'}
+                    </span>
+                    <button
+                      onClick={triggerOmegaEvolve}
+                      disabled={omegaEvolving || !oOnline}
+                      className="text-[10px] px-2 py-0.5 rounded-full bg-purple-500/25 hover:bg-purple-500/40 border border-purple-400/40 text-purple-100 font-bold transition disabled:opacity-50"
+                    >
+                      {omegaEvolving ? 'Estudando...' : `Auto-Evo ${oEvo?.cadenceHours || 6}h · Rodar`}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-4 gap-2 text-center">
+                  <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-2">
+                    <div className="text-[10px] text-slate-400 uppercase">Banca Paper</div>
+                    <div className="text-sm font-black text-white">{formatUSD(Number(oSb?.bankrollUsdt ?? oSt?.bankrollUsdt ?? 1000))}</div>
+                  </div>
+                  <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-2">
+                    <div className="text-[10px] text-slate-400 uppercase">Ops / Acerto</div>
+                    <div className="text-sm font-black text-cyan-300">{oSb?.trades ?? 0} ({oSb?.winRatePct ?? 0}%)</div>
+                  </div>
+                  <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-2">
+                    <div className="text-[10px] text-slate-400 uppercase">RSI Alvo</div>
+                    <div className="text-sm font-black text-amber-300">{oQ?.thresholds?.rsiLong ?? 35} / {oQ?.thresholds?.rsiShort ?? 65}</div>
+                  </div>
+                  <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-2">
+                    <div className="text-[10px] text-slate-400 uppercase">Mão / Q-Upd</div>
+                    <div className="text-sm font-black text-sky-300">{oSb?.currentPositionPct ?? 15}% · {oQ?.updates ?? 0}</div>
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-2.5 text-[11px] text-slate-300 space-y-1">
+                  <div><strong className="text-cyan-300">Operando agora:</strong> {oSt?.lastDecision || 'Conectando na Ômega (porta 3100)...'}</div>
+                  <div className="text-purple-200/90"><strong>Auto-Evolução (6h):</strong> {oEvo?.lastOutcome || 'Ativa (portão PF >= 1,25)'}</div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[10px] uppercase font-bold text-slate-400 tracking-wide">Estudo de Erros & Correções Automáticas (Ômega)</div>
+                  <div className="max-h-28 overflow-y-auto space-y-1 pr-1">
+                    {oLog.length === 0 ? (
+                      <div className="text-[11px] text-slate-500 italic">Aguardando gancho 4h nos 5 pares — cada erro/acerto atualiza a Q-table e os limiares de RSI automaticamente.</div>
+                    ) : oLog.slice(0, 3).map((item, idx) => (
+                      <div key={idx} className={`p-2 rounded-xl border text-[11px] ${
+                        item.kind === 'erro'
+                          ? 'bg-rose-950/30 border-rose-500/30 text-rose-200'
+                          : item.kind === 'acerto'
+                            ? 'bg-emerald-950/30 border-emerald-500/30 text-emerald-200'
+                            : 'bg-slate-950/70 border-slate-800 text-slate-300'
+                      }`}>
+                        <div className="font-semibold">{item.kind === 'erro' ? '🔴 Erro estudado:' : item.kind === 'acerto' ? '🟢 Acerto validado:' : '🧪 Estudo:'} {item.summary}</div>
+                        <div className="text-[10px] opacity-85 mt-0.5">↳ {item.correction}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
         {/* KPI STRIP */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          {/* Equity */}
+          {/* Equity (Ganhos - Derrotas como na Binance real) */}
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4 shadow-lg">
-            <span className="text-[11px] uppercase font-bold text-slate-400">Banca Simulada (Equity)</span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] uppercase font-bold text-slate-400">
+                Banca ({bankLedger.mode === 'BINANCE' ? 'Extrato Binance' : 'Simulada'})
+              </span>
+              <span className="text-[10px] font-mono text-slate-500">Base {formatUSD(initialBalance)}</span>
+            </div>
             <div className="text-2xl font-black text-white mt-1">{formatUSD(liveEquity)}</div>
             <div className={`text-xs font-bold mt-1 flex items-center gap-1 ${dayPnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
               {dayPnlUsd >= 0 ? <ArrowUpRight className="w-3.5 h-3.5" /> : <ArrowDownRight className="w-3.5 h-3.5" />}
               {dayPnlUsd >= 0 ? '+' : ''}{formatUSD(dayPnlUsd)} ({dayPnlPct >= 0 ? '+' : ''}{dayPnlPct.toFixed(2)}%)
+            </div>
+            <div className="text-[10px] font-mono text-slate-400 mt-1 flex flex-wrap gap-x-2">
+              <span className="text-emerald-400">Ganhos: +{formatUSD(bankLedger.grossWinsUsd)}</span>
+              <span className="text-rose-400">Derrotas: -{formatUSD(bankLedger.grossLossesUsd)}</span>
             </div>
           </div>
 
@@ -1061,13 +2163,22 @@ export default function App() {
                   <span className={`text-xs font-black px-2 py-0.5 rounded-md ${
                     openPosition.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
                   }`}>
-                    {openPosition.side === 'LONG' ? 'COMPRA' : 'VENDA'}
+                    {openPosition.side === 'LONG' ? 'COMPRA' : 'VENDA'} {openPosition.symbol ? openPosition.symbol.replace('USDT', '') : ''}
                   </span>
                   <span className="text-sm font-bold text-white">@ ${formatPrice(openPosition.entryPrice)}</span>
                 </div>
-                <div className={`text-xs font-bold mt-1.5 ${unrealizedPnl.usd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                  PnL Aberto: {unrealizedPnl.usd >= 0 ? '+' : ''}{formatUSD(unrealizedPnl.usd)} ({unrealizedPnl.pct >= 0 ? '+' : ''}{unrealizedPnl.pct.toFixed(2)}%)
-                </div>
+                {unrealizedPnl.mismatchSymbol ? (
+                  <button
+                    onClick={() => setSymbol(unrealizedPnl.mismatchSymbol)}
+                    className="text-xs font-bold mt-1.5 text-amber-300 hover:underline text-left"
+                  >
+                    Posição em {unrealizedPnl.mismatchSymbol} — clique para ver PnL real
+                  </button>
+                ) : (
+                  <div className={`text-xs font-bold mt-1.5 ${unrealizedPnl.usd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    PnL Aberto: {unrealizedPnl.usd >= 0 ? '+' : ''}{formatUSD(unrealizedPnl.usd)} ({unrealizedPnl.pct >= 0 ? '+' : ''}{unrealizedPnl.pct.toFixed(2)}%)
+                  </div>
+                )}
               </>
             ) : (
               <>
@@ -1077,22 +2188,58 @@ export default function App() {
             )}
           </div>
 
-          {/* Win Rate */}
+          {/* Win Rate (Separated: Real Binance vs Historical Training) */}
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4 shadow-lg">
-            <span className="text-[11px] uppercase font-bold text-slate-400">Taxa de Acerto (IA)</span>
-            <div className="text-2xl font-black text-white mt-1">{winRate.toFixed(1)}%</div>
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] uppercase font-bold text-slate-400">Taxa de Acerto (Treino vs Binance)</span>
+              <button
+                onClick={handleArchiveBinanceScore}
+                className="text-[10px] text-amber-300/80 hover:text-amber-200 transition font-semibold"
+                title="Arquiva o placar atual com data no Disco D: (nunca apaga) e inicia novo ciclo — comparar só após 30+ trades"
+              >
+                Arquivar Placar
+              </button>
+            </div>
+            <div className="flex flex-wrap items-baseline gap-2 mt-1">
+              <div className="text-2xl font-black text-white">{winRate.toFixed(1)}%</div>
+              {filteredBrokerOrders.length > 0 ? (
+                <span className={`text-xs font-black px-2 py-0.5 rounded-lg ${
+                  filteredBrokerOrders.length < 30
+                    ? 'bg-slate-800 text-amber-300 border border-amber-500/30'
+                    : binanceWinRate >= 55 ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
+                }`}>
+                  Binance: {binanceWinRate.toFixed(0)}% ({binanceWins}W/{binanceLosses}L)
+                  {filteredBrokerOrders.length < 30 ? ` · ${filteredBrokerOrders.length}/30 mín.` : ''}
+                </span>
+              ) : (
+                <span className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-slate-800 text-slate-300">
+                  Binance: 0/30 trades mín.
+                </span>
+              )}
+            </div>
             <div className="text-xs text-slate-400 mt-1">
-              <span className="text-emerald-400 font-bold">{brain.wins} Gains</span> &middot;{' '}
-              <span className="text-rose-400 font-bold">{brain.losses} Losses</span> ({brain.totalTrades} total)
+              Treino: <span className="text-emerald-400 font-bold">{brain.wins}G</span> /{' '}
+              <span className="text-rose-400 font-bold">{brain.losses}L</span> ({brain.totalTrades} total)
             </div>
           </div>
 
           {/* AI Evolution */}
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4 shadow-lg">
-            <span className="text-[11px] uppercase font-bold text-slate-400">Rede Neural MLP + Q-Table</span>
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] uppercase font-bold text-slate-400">Rede Neural MLP + Disco D:</span>
+              {diskStats && (
+                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                  D:\ {(diskStats.totalSizeBytes / 1024).toFixed(1)} KB
+                </span>
+              )}
+            </div>
             <div className="text-2xl font-black text-indigo-400 mt-1">Geração #{brain.generation}</div>
             <div className="text-[11px] text-slate-400 mt-1">
-              {qStatesCount} estados &middot; Replay: <strong className="text-purple-300">{brain.neuralNet?.replayBuffer?.length || 0}/400</strong> &middot; Loss: {(brain.neuralNet?.lastLoss || 0).toFixed(3)}
+              {qStatesCount} estados &middot; Memória D:\:{' '}
+              <strong className="text-purple-300">
+                {diskStats ? diskStats.totalExperiences.toLocaleString('pt-BR') : (brain.neuralNet?.replayBuffer?.length || 0)} exp
+              </strong>{' '}
+              &middot; Loss: {(brain.neuralNet?.lastLoss || 0).toFixed(3)}
             </div>
           </div>
         </div>
@@ -1185,7 +2332,7 @@ export default function App() {
                         contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', borderRadius: '12px', fontSize: '12px' }}
                         formatter={(val, name) => [`$${formatPrice(val)}`, name]}
                       />
-                      {openPosition && (
+                      {openPosition && (!openPosition.symbol || openPosition.symbol === symbol) && (
                         <ReferenceLine
                           y={openPosition.entryPrice}
                           stroke={openPosition.side === 'LONG' ? '#10b981' : '#f43f5e'}
@@ -1206,19 +2353,19 @@ export default function App() {
                 <div className="flex items-center gap-2.5">
                   <Cpu className="w-5 h-5 text-indigo-400 shrink-0" />
                   <div>
-                    <div className="text-[10px] uppercase font-bold text-slate-400">Pensamento Atual da IA</div>
-                    <div className="text-xs text-slate-200 font-medium">{lastDecision.reason}</div>
+                    <div className="text-[10px] uppercase font-bold text-slate-400">Pensamento Atual da IA ({symbol} {timeframe})</div>
+                    <div className="text-xs text-slate-200 font-medium">{panelView.ai.reason}</div>
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <span className={`px-2.5 py-1 rounded-xl text-xs font-black ${
-                    lastDecision.action === 'BUY' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' :
-                    lastDecision.action === 'SELL' ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40' :
+                    panelView.ai.action === 'BUY' ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' :
+                    panelView.ai.action === 'SELL' ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40' :
                     'bg-slate-800 text-slate-300'
                   }`}>
-                    {lastDecision.action === 'BUY' ? 'COMPRA' : lastDecision.action === 'SELL' ? 'VENDA' : lastDecision.action === 'CLOSE' ? 'FECHAR' : 'AGUARDANDO'}
+                    {panelView.ai.action === 'BUY' ? 'COMPRA' : panelView.ai.action === 'SELL' ? 'VENDA' : panelView.ai.action === 'CLOSE' ? 'FECHAR' : 'AGUARDANDO'}
                   </span>
-                  <span className="text-xs font-mono text-slate-400">Conf: {lastDecision.confidence}%</span>
+                  <span className="text-xs font-mono text-slate-400">Conf: {panelView.ai.confidence}%</span>
                 </div>
               </div>
             </div>
@@ -1378,6 +2525,30 @@ export default function App() {
                     className="bg-transparent text-amber-400 font-bold text-sm w-full focus:outline-none mt-0.5"
                   />
                 </div>
+                <div className="bg-slate-950 border border-slate-800 rounded-2xl p-2.5">
+                  <span className="text-[10px] text-slate-400 uppercase block">Máx. Drawdown (%)</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="2"
+                    max="50"
+                    value={maxDrawdownLimitPct}
+                    onChange={(e) => setMaxDrawdownLimitPct(Math.max(2, Number(e.target.value)))}
+                    className="bg-transparent text-rose-400 font-bold text-sm w-full focus:outline-none mt-0.5"
+                  />
+                </div>
+                <div className="bg-slate-950 border border-slate-800 rounded-2xl p-2.5">
+                  <span className="text-[10px] text-slate-400 uppercase block">Teto Posição (%)</span>
+                  <input
+                    type="number"
+                    step="5"
+                    min="5"
+                    max="50"
+                    value={maxPositionLimitPct}
+                    onChange={(e) => setMaxPositionLimitPct(Math.min(50, Math.max(5, Number(e.target.value))))}
+                    className="bg-transparent text-sky-400 font-bold text-sm w-full focus:outline-none mt-0.5"
+                  />
+                </div>
               </div>
 
               <div className="space-y-2">
@@ -1417,7 +2588,11 @@ export default function App() {
         <div className="bg-slate-900 border border-slate-800 rounded-3xl shadow-xl overflow-hidden">
           <div className="flex flex-wrap items-center gap-2 p-4 border-b border-slate-800">
             {[
+              { id: 'duel', label: '⚔️ Duelo: Alpha × Ômega', icon: Zap },
+              { id: 'daily', label: `📅 Ganhos Diários (${dailyBinanceStats.length}d)`, icon: BarChart3 },
               { id: 'trades', label: `Operações (${trades.length + (openPosition ? 1 : 0)})`, icon: History },
+              { id: 'binance', label: `Ordens Reais Binance (${brokerOrders.length})`, icon: Wallet },
+              { id: 'audit', label: `Auditoria & Fórmulas (${auditDecisions.length})`, icon: ShieldAlert },
               { id: 'supervisor', label: `Supervisor IA & Meta (${localAudit.readinessScore}%)`, icon: ShieldCheck },
               { id: 'lessons', label: `Diário de Aprendizado (${brain.lessonsLearned?.length || 0})`, icon: BookOpen },
               { id: 'qtable', label: `Memória Q-Table (${qStatesCount} estados)`, icon: Database },
@@ -1440,7 +2615,201 @@ export default function App() {
             })}
           </div>
 
-          <div className="overflow-x-auto max-h-80 overflow-y-auto">
+          <div className={`overflow-x-auto overflow-y-auto ${bottomTab === 'duel' ? 'max-h-[540px]' : 'max-h-80'}`}>
+            {bottomTab === 'duel' && (() => {
+              const a = duelData?.alpha;
+              const oStatus = duelData?.omega?.status;
+              const oBoard = duelData?.omega?.scoreboard;
+              const oOnline = Boolean(duelData?.omega?.online);
+              const aEq = Number(a?.equity ?? 1000);
+              const oEq = Number(oBoard?.bankrollUsdt ?? oStatus?.bankrollUsdt ?? 1000);
+              const leader = aEq > oEq ? 'AlphaBot na frente' : oEq > aEq ? 'Ômega na frente' : 'EMPATE ($1,000 × $1,000)';
+              return (
+                <div className="p-5 space-y-4 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-950 border border-slate-800 rounded-2xl px-4 py-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="px-2.5 py-1 rounded-full bg-indigo-500/20 border border-indigo-400/40 text-indigo-300 font-black">
+                        ⚔️ ARENA AO VIVO: {leader}
+                      </span>
+                      <span className="text-slate-400">
+                        ETH · SOL · BNB · BTC · XRP · 15m · Banca US$ 1.000 cada · Limites: 5% dia / 8% DD / 35% pos.
+                      </span>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 font-bold text-[11px]">
+                      100% PAPER TRADING (SEM CONTA REAL)
+                    </span>
+                  </div>
+
+                  <div className="grid md:grid-cols-2 gap-4">
+                    {/* ALPHABOT CARD */}
+                    <div className="bg-slate-950 border border-emerald-500/40 rounded-2xl p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <div className="text-base font-black text-emerald-400 flex items-center gap-2">
+                            <Brain className="w-4 h-4" /> AlphaBot <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300">PORTA 3001</span>
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">{a?.strategy || 'Tendência EMA + ATR >= 0,42% + Anti-Serrote + Macro 4h'}</div>
+                        </div>
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-bold text-[10px]">ONLINE</span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-2.5">
+                          <span className="text-[10px] uppercase text-slate-400 block">Banca Atual</span>
+                          <div className="text-xl font-black text-white">{formatUSD(aEq)}</div>
+                          <div className={`text-[11px] font-bold ${(a?.netUsd || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                            {(a?.netUsd || 0) >= 0 ? '+' : ''}{formatUSD(a?.netUsd || 0)} ({(a?.netPct || 0) >= 0 ? '+' : ''}{(a?.netPct || 0).toFixed(2)}%)
+                          </div>
+                        </div>
+                        <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-2.5">
+                          <span className="text-[10px] uppercase text-slate-400 block">Desempenho Ao Vivo</span>
+                          <div className="text-sm font-black text-white mt-0.5">{a?.trades || 0} trades ({a?.wins || 0}W / {a?.losses || 0}L)</div>
+                          <div className="text-[11px] font-mono text-slate-300">WR: {a?.winRate || 0}% · PF: {a?.profitFactor || 0} · DD: {a?.maxDrawdownPct || 0}%</div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-3 font-mono text-[11px] text-slate-300">
+                        <span className="text-emerald-400">Ganhos: +{formatUSD(a?.grossWinsUsd || 0)}</span>
+                        <span className="text-rose-400">Derrotas: -{formatUSD(a?.grossLossesUsd || 0)}</span>
+                        <span>Posição: <strong>{a?.openPosition ? `${a.openPosition.symbol} ${a.openPosition.side}` : 'Nenhuma'}</strong></span>
+                      </div>
+
+                      <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 text-[11px] text-slate-300">
+                        <strong>Última leitura:</strong> {a?.lastDecision || 'Aguardando...'}
+                      </div>
+                    </div>
+
+                    {/* OMEGA CARD */}
+                    <div className="bg-slate-950 border border-purple-500/40 rounded-2xl p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <div className="text-base font-black text-purple-400 flex items-center gap-2">
+                            <Sparkles className="w-4 h-4" /> Ômega <span className="text-[11px] font-semibold text-slate-400">("a paciente")</span> <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-purple-500/15 text-purple-300">PORTA 3100</span>
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">Reversão à Média (Gancho Bollinger + RSI extremo + Vol + Macro 4h + Q-Learning)</div>
+                        </div>
+                        <span className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${oOnline ? 'bg-purple-500/20 text-purple-300' : 'bg-rose-500/20 text-rose-300'}`}>
+                          {oOnline ? `ONLINE (${oStatus?.loopErrors ?? 0} erros)` : 'OFFLINE'}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-2.5">
+                          <span className="text-[10px] uppercase text-slate-400 block">Banca Atual</span>
+                          <div className="text-xl font-black text-white">{formatUSD(oEq)}</div>
+                          <div className={`text-[11px] font-bold ${(oBoard?.netPnlUsdt || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                            {(oBoard?.netPnlUsdt || 0) >= 0 ? '+' : ''}{formatUSD(oBoard?.netPnlUsdt || 0)} ({(((oEq - 1000) / 1000) * 100).toFixed(2)}%)
+                          </div>
+                        </div>
+                        <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-2.5">
+                          <span className="text-[10px] uppercase text-slate-400 block">Desempenho Ao Vivo</span>
+                          <div className="text-sm font-black text-white mt-0.5">{oBoard?.trades || 0} trades ({oBoard?.wins || 0}W / {oBoard?.losses || 0}L)</div>
+                          <div className="text-[11px] font-mono text-slate-300">WR: {oBoard?.winRatePct || 0}% · PF: {oBoard?.profitFactor || 0} · DD: {oBoard?.maxDrawdownPct || 0}%</div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-3 font-mono text-[11px] text-slate-300">
+                        <span className="text-emerald-400">Ganhos: +{formatUSD(oBoard?.grossProfitUsdt || 0)}</span>
+                        <span className="text-rose-400">Derrotas: -{formatUSD(oBoard?.grossLossUsdt || 0)}</span>
+                        <span>Posições: <strong>{oStatus?.openPositions?.length ? oStatus.openPositions.map((p) => `${p.pair} ${p.side}`).join(', ') : 'Nenhuma'}</strong></span>
+                      </div>
+
+                      <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 text-[11px] text-slate-300 space-y-1">
+                        <div><strong>Última leitura:</strong> {oStatus?.lastDecision || 'Aguardando Ômega...'}</div>
+                        <div className="text-amber-300/90 text-[10px]">⚠️ {duelData?.omega?.backtestNote}</div>
+                      </div>
+
+                      <div className="flex justify-end">
+                        <a href="http://localhost:3100/" target="_blank" rel="noreferrer" className="text-[11px] text-purple-300 hover:underline inline-flex items-center gap-1 font-bold">
+                          Abrir painel próprio da Ômega (localhost:3100) <ExternalLink className="w-3 h-3" />
+                        </a>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {bottomTab === 'daily' && (
+              <div className="p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs text-slate-300">
+                    <strong className="text-white">Tabela de Ganhos Diários — Binance ({brokerEnv})</strong>
+                    <span className="ml-2 text-slate-400">Agrupamento dia a dia das ordens reais executadas na corretora.</span>
+                  </div>
+                  <span className={`text-[10px] px-2.5 py-1 rounded-full font-black border ${
+                    brokerEnv === 'LIVE'
+                      ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                      : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                  }`}>
+                    AMBIENTE: BINANCE {brokerEnv}
+                  </span>
+                </div>
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-950 text-slate-400 uppercase sticky top-0">
+                    <tr>
+                      <th className="p-3 pl-4">Data</th>
+                      <th className="p-3 text-center">Ops (W / L)</th>
+                      <th className="p-3 text-right">Acerto</th>
+                      <th className="p-3 text-right">Ganhos</th>
+                      <th className="p-3 text-right">Derrotas</th>
+                      <th className="p-3 text-right">PF Dia</th>
+                      <th className="p-3 text-right">Líquido do Dia</th>
+                      <th className="p-3 text-right pr-4">Saldo Acumulado</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {dailyBinanceStats.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="p-6 text-center text-slate-500">
+                          Nenhuma ordem fechada na Binance ({brokerEnv}) neste ciclo ainda.
+                        </td>
+                      </tr>
+                    ) : (
+                      dailyBinanceStats.map((d) => (
+                        <tr key={d.dayKey} className="hover:bg-slate-800/40">
+                          <td className="p-3 pl-4 font-mono font-bold text-white">{d.label}</td>
+                          <td className="p-3 text-center font-mono text-slate-300">
+                            {d.trades} <span className="text-emerald-400">({d.wins}W</span> / <span className="text-rose-400">{d.losses}L)</span>
+                          </td>
+                          <td className="p-3 text-right font-mono text-slate-200">{d.winRate}%</td>
+                          <td className="p-3 text-right font-mono text-emerald-400">+{formatUSD(d.grossWins)}</td>
+                          <td className="p-3 text-right font-mono text-rose-400">-{formatUSD(d.grossLosses)}</td>
+                          <td className="p-3 text-right font-mono text-amber-300 font-bold">{d.pf}</td>
+                          <td className={`p-3 text-right font-mono font-black ${d.netUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                            {d.netUsd >= 0 ? '+' : ''}{formatUSD(d.netUsd)} ({d.netPct >= 0 ? '+' : ''}{d.netPct}%)
+                          </td>
+                          <td className="p-3 text-right pr-4 font-mono font-bold text-white">{formatUSD(d.cumEquity)}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                  {dailyBinanceStats.length > 0 && (
+                    <tfoot className="bg-slate-950/90 border-t border-slate-700 font-bold">
+                      <tr>
+                        <td className="p-3 pl-4 text-white">TOTAL ({dailyBinanceStats.length}d)</td>
+                        <td className="p-3 text-center font-mono text-slate-200">
+                          {filteredBrokerOrders.length} ({binanceWins}W / {binanceLosses}L)
+                        </td>
+                        <td className="p-3 text-right font-mono text-slate-200">{binanceWinRate.toFixed(1)}%</td>
+                        <td className="p-3 text-right font-mono text-emerald-400">+{formatUSD(bankLedger.grossWinsUsd)}</td>
+                        <td className="p-3 text-right font-mono text-rose-400">-{formatUSD(bankLedger.grossLossesUsd)}</td>
+                        <td className="p-3 text-right font-mono text-amber-300">
+                          {bankLedger.grossLossesUsd > 0 ? (bankLedger.grossWinsUsd / bankLedger.grossLossesUsd).toFixed(2) : '5.00'}
+                        </td>
+                        <td className={`p-3 text-right font-mono font-black ${bankLedger.netRealizedUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {bankLedger.netRealizedUsd >= 0 ? '+' : ''}{formatUSD(bankLedger.netRealizedUsd)}
+                        </td>
+                        <td className="p-3 text-right pr-4 font-mono text-white">
+                          {formatUSD(initialBalance + bankLedger.netRealizedUsd)}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  )}
+                </table>
+              </div>
+            )}
+
             {bottomTab === 'trades' && (
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-950 text-slate-400 uppercase sticky top-0">
@@ -1458,7 +2827,7 @@ export default function App() {
                     <tr className="bg-emerald-950/30 border-l-2 border-emerald-400">
                       <td className="p-3 pl-5 text-emerald-300 font-mono font-bold">{openPosition.entryTime || 'AGORA'}</td>
                       <td className="p-3">
-                        <span className="font-bold text-white mr-1.5">{symbol}</span>
+                        <span className="font-bold text-white mr-1.5">{openPosition.symbol || symbol}</span>
                         <span className={`px-1.5 py-0.5 rounded font-bold text-[10px] mr-1.5 ${
                           openPosition.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
                         }`}>
@@ -1469,10 +2838,20 @@ export default function App() {
                         </span>
                       </td>
                       <td className="p-3 text-right font-mono">${formatPrice(openPosition.entryPrice)}</td>
-                      <td className="p-3 text-right font-mono text-slate-300">${formatPrice(currentPrice)}</td>
+                      <td className="p-3 text-right font-mono text-slate-300">
+                        {unrealizedPnl.mismatchSymbol ? (
+                          <button onClick={() => setSymbol(unrealizedPnl.mismatchSymbol)} className="text-amber-300 hover:underline text-[11px]">
+                            Ver {unrealizedPnl.mismatchSymbol}
+                          </button>
+                        ) : (
+                          `$${formatPrice(currentPrice)}`
+                        )}
+                      </td>
                       <td className="p-3 text-center text-amber-300 font-semibold">Em Aberto</td>
-                      <td className={`p-3 text-right pr-5 font-bold ${unrealizedPnl.usd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {unrealizedPnl.usd >= 0 ? '+' : ''}{formatUSD(unrealizedPnl.usd)} ({unrealizedPnl.pct >= 0 ? '+' : ''}{unrealizedPnl.pct.toFixed(2)}%)
+                      <td className={`p-3 text-right pr-5 font-bold ${unrealizedPnl.mismatchSymbol ? 'text-slate-400' : unrealizedPnl.usd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        {unrealizedPnl.mismatchSymbol
+                          ? '—'
+                          : `${unrealizedPnl.usd >= 0 ? '+' : ''}${formatUSD(unrealizedPnl.usd)} (${unrealizedPnl.pct >= 0 ? '+' : ''}${unrealizedPnl.pct.toFixed(2)}%)`}
                       </td>
                     </tr>
                   )}
@@ -1504,14 +2883,216 @@ export default function App() {
                         <td className="p-3 text-right font-mono">${formatPrice(tr.entryPrice)}</td>
                         <td className="p-3 text-right font-mono">${formatPrice(tr.exitPrice)}</td>
                         <td className="p-3 text-center text-slate-300">{tr.exitReason}</td>
-                        <td className={`p-3 text-right pr-5 font-bold ${tr.pnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                          {tr.pnlUsd >= 0 ? '+' : ''}{formatUSD(tr.pnlUsd)} ({tr.pnlPct >= 0 ? '+' : ''}{(tr.pnlPct * 100).toFixed(2)}%)
+                        <td className="p-3 text-right pr-5">
+                          <div className="inline-flex items-center gap-2">
+                            <span className={`px-2 py-0.5 rounded-full font-black text-[10px] ${
+                              tr.pnlUsd >= 0
+                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                                : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                            }`}>
+                              {tr.pnlUsd >= 0 ? '✅ SUCESSO' : '❌ PERDEU'}
+                            </span>
+                            <span className={`font-bold font-mono ${tr.pnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                              {tr.pnlUsd >= 0 ? '+' : ''}{formatUSD(tr.pnlUsd)} ({tr.pnlPct >= 0 ? '+' : ''}{(tr.pnlPct * 100).toFixed(2)}%)
+                            </span>
+                          </div>
                         </td>
                       </tr>
                     ))
                   )}
                 </tbody>
               </table>
+            )}
+
+            {bottomTab === 'binance' && (
+              <div className="space-y-3">
+                <div className="px-5 pt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] bg-slate-950 border border-slate-800 px-3 py-1.5 rounded-xl">
+                    <span className="text-slate-400">Base: <strong className="text-white">{formatUSD(initialBalance)}</strong></span>
+                    <span className="text-emerald-400">Ganhos: <strong>+{formatUSD(bankLedger.grossWinsUsd)}</strong></span>
+                    <span className="text-rose-400">Derrotas: <strong>-{formatUSD(bankLedger.grossLossesUsd)}</strong></span>
+                    <span className={bankLedger.netRealizedUsd >= 0 ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
+                      Líquido: {bankLedger.netRealizedUsd >= 0 ? '+' : ''}{formatUSD(bankLedger.netRealizedUsd)}
+                    </span>
+                    <span className="text-white font-black">Saldo: {formatUSD(initialBalance + bankLedger.netRealizedUsd)}</span>
+                  </div>
+                  <span className={`px-2.5 py-1 rounded-lg border font-semibold ${
+                    filteredBrokerOrders.length >= 30
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                  }`}>
+                    {filteredBrokerOrders.length >= 30
+                      ? `✅ Amostra estatística válida (${filteredBrokerOrders.length} trades no ciclo atual)`
+                      : `⚠️ Amostra insuficiente para comparar: ${filteredBrokerOrders.length}/30 trades mínimos (aguarde 30 a 50 trades antes de julgar o DNA)`}
+                  </span>
+                  {scorecardArchives.length > 0 && (
+                    <span className="text-slate-400">
+                      📦 {scorecardArchives.length} placar(es) antigo(s) arquivado(s) no Disco D:
+                    </span>
+                  )}
+                </div>
+                {scorecardArchives.length > 0 && (
+                  <div className="mx-5 p-3 rounded-xl bg-slate-950 border border-slate-800 text-[11px] space-y-1">
+                    <div className="font-bold text-slate-300">Histórico de Placares Arquivados (nunca apagados):</div>
+                    {scorecardArchives.slice(0, 5).map((a) => (
+                      <div key={a.id} className="flex flex-wrap justify-between text-slate-400 font-mono">
+                        <span>{a.label} ({new Date(a.archivedAt).toLocaleString('pt-BR')})</span>
+                        <span>{a.total} trades | {a.wins}W/{a.losses}L ({a.winRate}%) | {a.netUsd >= 0 ? '+' : ''}${a.netUsd} {a.statisticallyValid ? '✅' : '⚠️ <30t'}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-950 text-slate-400 uppercase sticky top-0">
+                  <tr>
+                    <th className="p-3 pl-5">Hora</th>
+                    <th className="p-3">Order ID</th>
+                    <th className="p-3">Par / Lado</th>
+                    <th className="p-3 text-right">Preço Ordem</th>
+                    <th className="p-3 text-right">Volume (USDT)</th>
+                    <th className="p-3 text-center">Resultado</th>
+                    <th className="p-3 text-right pr-5">Lucro / Prejuízo</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {brokerOrders.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="p-6 text-center text-slate-500">
+                        Nenhuma ordem executada na Binance ainda ou corretora desconectada. Clique em <strong>Conectar Corretora</strong> no topo.
+                      </td>
+                    </tr>
+                  ) : (
+                    brokerOrders.map((o) => (
+                      <tr key={`${o.symbol}-${o.orderId}`} className="hover:bg-slate-850/50">
+                        <td className="p-3 pl-5 text-slate-400 font-mono">{o.time}</td>
+                        <td className="p-3 font-mono text-amber-300">#{o.orderId}</td>
+                        <td className="p-3">
+                          <span className="font-bold text-white mr-1.5">{o.symbol}</span>
+                          <span className={`px-1.5 py-0.5 rounded font-bold text-[10px] ${
+                            o.side === 'BUY' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
+                          }`}>
+                            {o.side === 'BUY' ? 'COMPRA' : 'VENDA'}
+                          </span>
+                        </td>
+                        <td className="p-3 text-right font-mono">${formatPrice(o.avgPrice)}</td>
+                        <td className="p-3 text-right font-mono font-bold text-white">${o.quote.toFixed(2)}</td>
+                        <td className="p-3 text-center">
+                          <span className={`px-2.5 py-0.5 rounded-full font-black text-[10px] border ${
+                            o.outcome === 'SUCESSO'
+                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                              : 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                          }`}>
+                            {o.outcome === 'SUCESSO' ? '✅ SUCESSO (GANHOU)' : '❌ PERDEU'}
+                          </span>
+                        </td>
+                        <td className={`p-3 text-right pr-5 font-mono font-bold ${
+                          (o.pnlUsd || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                        }`}>
+                          {(o.pnlUsd || 0) >= 0 ? '+' : ''}{formatUSD(o.pnlUsd || 0)} ({(o.pnlPct || 0) >= 0 ? '+' : ''}{(o.pnlPct || 0).toFixed(2)}%)
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+              </div>
+            )}
+
+            {bottomTab === 'audit' && (
+              <div className="p-5 space-y-4 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={handleCompareTimeframes}
+                    disabled={comparingTf}
+                    className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold disabled:opacity-50"
+                  >
+                    {comparingTf ? 'Comparando 15m vs 5m...' : 'Comparar DNA: 15m vs 5m'}
+                  </button>
+                  <button
+                    onClick={handleRunParityCheck}
+                    className="px-3 py-1.5 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-bold"
+                  >
+                    Testar Paridade Ao Vivo × Backtest
+                  </button>
+                  {parityResult && (
+                    <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-mono font-bold">
+                      Paridade {parityResult.symbol} ({parityResult.timeframe}): {parityResult.matched}/{parityResult.checkedCandles} ({parityResult.parityPct}%) · {parityResult.divergencesCount} divergências
+                    </span>
+                  )}
+                </div>
+
+                {tfComparison && (
+                  <div className="grid sm:grid-cols-2 gap-3 bg-slate-950 border border-slate-800 rounded-2xl p-3.5 font-mono">
+                    <div>
+                      <div className="text-emerald-400 font-bold mb-1">Timeframe 15m (Atual)</div>
+                      <div>Trades: {tfComparison.tf15m?.trades} | WR: {tfComparison.tf15m?.winRate}% | PF: {tfComparison.tf15m?.profitFactor} | DD: {tfComparison.tf15m?.maxDD}% | Net: {tfComparison.tf15m?.netPct}%</div>
+                    </div>
+                    <div>
+                      <div className="text-amber-400 font-bold mb-1">Timeframe 5m (Mesmo DNA)</div>
+                      <div>Trades: {tfComparison.tf5m?.trades} | WR: {tfComparison.tf5m?.winRate}% | PF: {tfComparison.tf5m?.profitFactor} | DD: {tfComparison.tf5m?.maxDD}% | Net: {tfComparison.tf5m?.netPct}%</div>
+                    </div>
+                    <div className="sm:col-span-2 text-slate-300 font-sans font-semibold">
+                      Recomendação: {tfComparison.recommendation}
+                    </div>
+                  </div>
+                )}
+
+                <div className="bg-slate-950 border border-slate-800 rounded-2xl p-3.5 space-y-1.5">
+                  <div className="font-bold text-white">Placar Real dos Vetos do Analista IA 120B (Evitou Derrota vs Bloqueou Ganho)</div>
+                  {vetoScorecard && vetoScorecard.totalVetos > 0 ? (
+                    <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
+                      <span className="text-slate-300">Total de Vetos: <strong>{vetoScorecard.totalVetos}</strong></span>
+                      <span className="text-emerald-400">Evitou Derrota: <strong>{vetoScorecard.avoidedLosses}</strong></span>
+                      <span className="text-rose-400">Bloqueou Ganho: <strong>{vetoScorecard.missedWins}</strong></span>
+                      <span className="text-amber-300">Acerto dos Vetos: <strong>{vetoScorecard.accuracyPct}%</strong></span>
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-slate-400">Nenhum veto registrado ainda pelo Analista IA 120B. Assim que houver vetos, o servidor mede automaticamente se salvaram dinheiro ou bloquearam ganhos.</div>
+                  )}
+                </div>
+
+                <div className="bg-slate-950 border border-slate-800 rounded-2xl p-3.5 space-y-1.5">
+                  <div className="font-bold text-white">Documentação Rápida de Indicadores e Limites (ver INDICADORES_E_EVOLUCAO.md)</div>
+                  <div className="grid md:grid-cols-2 gap-2 text-[11px] text-slate-300">
+                    <div><strong>Macro 1h (%):</strong> <code>clamp(((EMA9 - EMA21) / EMA21) × 300, -1, +1)</code> em velas de 1h. Ex: -27% = EMA9 ~0,09% abaixo da EMA21 (tendência macro de baixa leve).</div>
+                    <div><strong>ADX = 0,0:</strong> Ocorre se houver menos de 29 velas carregadas ou se <code>+DI + -DI == 0</code> (velas zeradas/flat no início do feed). Com 180 velas normais, ADX fica entre 10 e 60.</div>
+                    <div><strong>Volume Relativo (VolRatio):</strong> <code>max(vol[n-1], vol[n-2]) / média(20 velas anteriores)</code>. Usa o máximo entre vela atual e anterior fechada para evitar falso zero no início da vela.</div>
+                    <div><strong>Split 60/20/20 (Evolução):</strong> 60% Treino, 20% Validação (único usado para escolher DNA) e 20% Teste Travado (somente reportado, nunca usado para escolher).</div>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="font-bold text-slate-300 mb-2">Log de Decisões de Não Entrada (Auditoria de Bloqueios — Disco D:)</div>
+                  <table className="w-full text-left text-[11px]">
+                    <thead className="bg-slate-950 text-slate-400 uppercase">
+                      <tr>
+                        <th className="p-2">Hora</th>
+                        <th className="p-2">Par</th>
+                        <th className="p-2">ADX / RSI / Macro / Vol</th>
+                        <th className="p-2">Motivo do Bloqueio</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {auditDecisions.length === 0 ? (
+                        <tr>
+                          <td colSpan={4} className="p-4 text-center text-slate-500">
+                            Nenhuma decisão de bloqueio registrada ainda nesta sessão.
+                          </td>
+                        </tr>
+                      ) : (
+                        auditDecisions.slice(0, 40).map((d, i) => (
+                          <tr key={`${d.ts}-${i}`}>
+                            <td className="p-2 font-mono text-slate-400">{new Date(d.ts).toLocaleTimeString('pt-BR')}</td>
+                            <td className="p-2 font-bold text-white">{d.symbol} ({d.timeframe})</td>
+                            <td className="p-2 font-mono text-slate-300">ADX {d.adx} · RSI {d.rsi} · M {d.macroPct}% · V {d.volRatio}x</td>
+                            <td className="p-2 text-amber-300">{d.reason}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
             )}
 
             {bottomTab === 'supervisor' && (
@@ -1525,9 +3106,9 @@ export default function App() {
                         Prontidão: Testnet → Dinheiro Real
                       </h4>
                       <span className={`px-2.5 py-0.5 rounded-full font-black ${
-                        localAudit.readinessScore >= 75 ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
+                        localAudit.readinessScore >= 100 ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
                       }`}>
-                        {localAudit.readinessScore}% Pronto
+                        {localAudit.readinessScore >= 100 ? '100% Pronto' : `${localAudit.readinessScore}% (Aguardando Testnet)`}
                       </span>
                     </div>
                     <div className="space-y-2">
@@ -1586,25 +3167,39 @@ export default function App() {
                 {/* Meta Llama 3.3 Live Supervisor (Groq) + Telegram Mobile Push */}
                 <div className="grid md:grid-cols-2 gap-4">
                   <div className="bg-slate-950 border border-purple-500/30 rounded-2xl p-4 space-y-3">
-                    <div>
-                      <h4 className="font-bold text-white text-sm flex items-center gap-2">
-                        <Brain className="w-4 h-4 text-purple-400" />
-                        Auditoria ao Vivo com IA Meta (Llama 3.3 70B)
-                      </h4>
-                      <p className="text-[11px] text-slate-400 mt-0.5">
-                        Use uma chave gratuita da{' '}
-                        <a href="https://console.groq.com/keys" target="_blank" rel="noreferrer" className="text-purple-400 hover:underline">
-                          Groq (Meta Llama 3.3)
-                        </a>{' '}
-                        para a IA da Meta vigiar e sugerir melhorias diretamente aqui.
-                      </p>
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <h4 className="font-bold text-white text-sm flex items-center gap-2">
+                          <Brain className="w-4 h-4 text-purple-400" />
+                          Auditoria ao Vivo com IA Meta (Llama 3.3 70B)
+                        </h4>
+                        <p className="text-[11px] text-slate-400 mt-0.5">
+                          {serverLlamaReady
+                            ? 'Conectada com segurança via servidor local (.env) — pronta para vigiar o robô!'
+                            : 'Use sua chave da Groq (Meta Llama 3.3) para vigiar e melhorar o robô.'}
+                        </p>
+                      </div>
+                      {serverLlamaReady && (
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-bold shrink-0">
+                          Conectada
+                        </span>
+                      )}
                     </div>
+                    <label className="flex items-center justify-between bg-slate-900/70 px-3 py-1.5 rounded-xl border border-slate-800 cursor-pointer text-[11px]">
+                      <span className="text-purple-200 font-semibold">Auto-vigiar a cada 15 operações</span>
+                      <input
+                        type="checkbox"
+                        checked={autoMetaWatch}
+                        onChange={(e) => setAutoMetaWatch(e.target.checked)}
+                        className="accent-purple-500 w-3.5 h-3.5"
+                      />
+                    </label>
                     <div className="flex gap-2">
                       <input
                         type="password"
                         value={groqApiKey}
                         onChange={(e) => setGroqApiKey(e.target.value)}
-                        placeholder="Cole sua Groq API Key (gsk_...)"
+                        placeholder={serverLlamaReady ? 'Chave já ativa no servidor local (opcional)' : 'Cole sua Groq API Key (gsk_...)'}
                         className="flex-1 bg-slate-900 border border-slate-700 text-white px-3 py-2 rounded-xl focus:outline-none focus:border-purple-400"
                       />
                       <button

@@ -2,7 +2,7 @@
  * Real-time market data feed via Binance public REST + WebSocket APIs.
  * Includes Order Book Imbalance (/api/v3/depth) and Multi-Timeframe Macro Trend.
  */
-import { calcEMASeries } from './indicators';
+import { calcEMASeries } from './indicators.js';
 
 export const SUPPORTED_PAIRS = [
   { symbol: 'BTCUSDT', label: 'BTC / USDT', name: 'Bitcoin', base: 'BTC' },
@@ -13,9 +13,10 @@ export const SUPPORTED_PAIRS = [
 ];
 
 export const TIMEFRAMES = [
-  { id: '1m', label: '1 min (Scalping)' },
+  { id: '15m', label: '15 min (Recomendado)' },
+  { id: '1h', label: '1 hora (Alta Precisão)' },
   { id: '5m', label: '5 min (Day Trade)' },
-  { id: '15m', label: '15 min (Intraday)' },
+  { id: '1m', label: '1 min (Scalping)' },
 ];
 
 export async function fetchHistoricalCandles(symbol = 'BTCUSDT', interval = '1m', limit = 250) {
@@ -69,6 +70,21 @@ export async function fetchMacroTrend(symbol = 'BTCUSDT', macroInterval = '15m')
   const last21 = ema21[ema21.length - 1];
   const diffPct = last21 > 0 ? (last9 - last21) / last21 : 0;
   return Number(Math.max(-1, Math.min(1, diffPct * 220)).toFixed(4));
+}
+
+/**
+ * Fetches 120 1h candles (EMA 50 vs EMA 100 ≈ EMA 200 vs EMA 400 on 15m) to determine 4h Macro Trend: +1 (UP), -1 (DOWN), 0 (NEUTRAL).
+ */
+export async function fetchMacro4hTrend(symbol = 'ETHUSDT') {
+  const candles = await fetchHistoricalCandles(symbol, '1h', 120);
+  const closes = candles.map((c) => c.close);
+  if (closes.length < 100) return 0;
+  const ema50 = calcEMASeries(closes, 50);
+  const ema100 = calcEMASeries(closes, 100);
+  const last50 = ema50[ema50.length - 1];
+  const last100 = ema100[ema100.length - 1];
+  if (!last100) return 0;
+  return last50 >= last100 ? 1 : -1;
 }
 
 export function subscribeLiveKline(symbol, interval, onCandleUpdate, onStatusChange) {

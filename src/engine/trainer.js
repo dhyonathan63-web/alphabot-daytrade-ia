@@ -1,5 +1,5 @@
-import { extractMarketFeatures, calcEMASeries } from './indicators';
-import { decideAction, learnFromTrade, saveBrain } from './rlAgent';
+import { extractMarketFeatures, calcEMASeries } from './indicators.js';
+import { decideAction, learnFromTrade, saveBrain } from './rlAgent.js';
 
 function computeMetrics(trades, equityCurve, initialBalance) {
   let grossProfit = 0;
@@ -76,23 +76,42 @@ function simulateSlice(initialBrain, candles, config, shouldLearn = true) {
     if (!features) continue;
 
     if (openPos) {
+      openPos.barsHeld = (openPos.barsHeld || 0) + 1;
       const rawPnlPct =
         openPos.side === 'LONG'
           ? (price - openPos.entryPrice) / openPos.entryPrice
           : (openPos.entryPrice - price) / openPos.entryPrice;
 
+      openPos.bestPnlPct = Math.max(openPos.bestPnlPct || 0, rawPnlPct);
+
+      // IA v4.1: 50% Partial Profit Taking at +55% of TP (locks guaranteed profit & sets remaining 50% to Break-Even)
+      if (!openPos.partialTaken && rawPnlPct >= openPos.tpPct * 0.55) {
+        const halfNotional = openPos.notional * 0.5;
+        const partialNetPct = rawPnlPct - feePerSide * 2;
+        const partialPnl = halfNotional * partialNetPct;
+        balance += partialPnl;
+        openPos.partialTaken = true;
+        openPos.partialPnlUsd = partialPnl;
+        openPos.notional = halfNotional;
+      }
+
+      // Break-Even & Trailing Stop: once trade hits +55% of TP, protect profit above fees (+0.12%)
+      const breakEvenTriggered = openPos.partialTaken || openPos.bestPnlPct >= openPos.tpPct * 0.55;
+      const effectiveFloor = breakEvenTriggered
+        ? Math.max(feePerSide * 2.4, openPos.bestPnlPct - openPos.slPct * 0.45)
+        : -openPos.slPct;
+
       let exitReason = null;
-      if (rawPnlPct <= -openPos.slPct) exitReason = 'Stop Loss';
-      else if (rawPnlPct >= openPos.tpPct) exitReason = 'Take Profit';
-      else {
-        const decision = decideAction(brain, features, openPos, { allowExploration: false, regimeFilter });
-        if (decision.action === 'CLOSE') exitReason = 'Reversão IA';
+      if (rawPnlPct <= effectiveFloor) {
+        exitReason = breakEvenTriggered ? 'Parcial 50% + Break-Even' : 'Stop Loss';
+      } else if (rawPnlPct >= openPos.tpPct) {
+        exitReason = openPos.partialTaken ? 'Parcial 50% + Take Profit' : 'Take Profit';
       }
 
       if (exitReason) {
         const netPnlPct = rawPnlPct - feePerSide * 2;
-        const pnlUsd = openPos.notional * netPnlPct;
-        balance += pnlUsd;
+        const pnlUsd = openPos.notional * netPnlPct + (openPos.partialPnlUsd || 0);
+        balance += openPos.notional * netPnlPct;
 
         const closedTrade = {
           id: `${shouldLearn ? 'train' : 'blind'}-${i}`,
@@ -131,11 +150,12 @@ function simulateSlice(initialBrain, candles, config, shouldLearn = true) {
       });
 
       if (decision.action === 'BUY' || decision.action === 'SELL') {
-        const dynSL = useDynamicATR && features.atrPct > 0
-          ? Math.max(0.0014, Math.min(0.015, features.atrPct * 1.3))
+        const atrBase = Math.max(0.003, features.atrPct || 0.003);
+        const dynSL = useDynamicATR
+          ? Math.max(0.0038, Math.min(0.022, atrBase * 1.6))
           : stopLossPct;
-        const dynTP = useDynamicATR && features.atrPct > 0
-          ? Math.max(0.0028, Math.min(0.03, features.atrPct * 2.5))
+        const dynTP = useDynamicATR
+          ? Math.max(0.0065, Math.min(0.040, atrBase * 2.5))
           : takeProfitPct;
 
         const notional = Math.max(10, balance * positionSizePct * (decision.sizeMultiplier || 1));
@@ -145,6 +165,8 @@ function simulateSlice(initialBrain, candles, config, shouldLearn = true) {
           notional,
           slPct: dynSL,
           tpPct: dynTP,
+          barsHeld: 0,
+          bestPnlPct: 0,
           entryStateKey: features.stateKey,
           entryVector: features.featureVector,
           entrySignals: { ...features.signals },

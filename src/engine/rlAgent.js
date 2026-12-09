@@ -5,9 +5,9 @@
  * - Adaptive Indicator Weights (EMA, RSI, MACD, Bollinger, Volume, Macro 15m, Order Book)
  * - Market Regime Filter (ADX) & Anti-Tilt Loss Streak Protection
  */
-import { createNeuralNet, forwardMLP, recordAndReplay } from './neuralNet';
+import { createNeuralNet, forwardMLP, recordAndReplay } from './neuralNet.js';
 
-const BRAIN_STORAGE_KEY = 'alphabot_rl_brain_v2';
+const BRAIN_STORAGE_KEY = 'alphabot_rl_brain_v3';
 
 export const DEFAULT_WEIGHTS = {
   ema: 0.22,
@@ -21,7 +21,7 @@ export const DEFAULT_WEIGHTS = {
 
 export function createInitialBrain() {
   return {
-    version: 2,
+    version: 3,
     qTable: {},
     weights: { ...DEFAULT_WEIGHTS },
     neuralNet: createNeuralNet(),
@@ -59,7 +59,17 @@ export function loadBrain() {
 
 export function saveBrain(brain) {
   try {
-    localStorage.setItem(BRAIN_STORAGE_KEY, JSON.stringify(brain));
+    // Keep browser localStorage compact (full archive is persisted on Drive D: via /api/memory/save)
+    const compact = {
+      ...brain,
+      neuralNet: brain.neuralNet
+        ? {
+            ...brain.neuralNet,
+            replayBuffer: (brain.neuralNet.replayBuffer || []).slice(-300),
+          }
+        : undefined,
+    };
+    localStorage.setItem(BRAIN_STORAGE_KEY, JSON.stringify(compact));
   } catch {
     // ignore storage quota errors
   }
@@ -108,7 +118,21 @@ function normalizeWeights(weights) {
  * Ensemble decision combining MLP Neural Net + Q-Table + Weighted Signals + Regime Filter + Anti-Tilt.
  */
 export function decideAction(brain, features, openPosition = null, options = {}) {
-  const { allowExploration = true, regimeFilter = true } = options;
+  const { allowExploration = true, regimeFilter = true, dna = null } = options;
+  const g = {
+    minAtrPct: dna?.minAtrPct ?? 0.0042,
+    maxAtrRatio: dna?.maxAtrRatio ?? 1.85,
+    maxEmaCrosses40: dna?.maxEmaCrosses40 ?? 2,
+    rsiLongMin: dna?.rsiLongMin ?? 50,
+    rsiLongMax: dna?.rsiLongMax ?? 68,
+    rsiShortMin: dna?.rsiShortMin ?? 32,
+    rsiShortMax: dna?.rsiShortMax ?? 52,
+    macroMin: dna?.macroMin ?? 0.04,
+    volBreakoutMult: dna?.volBreakoutMult ?? 1.4,
+    enableTrend: dna?.enableTrend ?? true,
+    enableVwap: dna?.enableVwap ?? true,
+    enableBreakout: dna?.enableBreakout ?? true,
+  };
 
   if (!features) {
     return {
@@ -149,64 +173,166 @@ export function decideAction(brain, features, openPosition = null, options = {})
 
   // Anti-Tilt: require stronger conviction after consecutive losses
   const antiTiltActive = (brain.lossStreak || 0) >= 3;
-  const minThreshold = antiTiltActive ? 0.14 : 0.06;
 
   let action = 'HOLD';
+  let setupName = '';
   let isExploration = false;
   let blockedByRegime = false;
+  let blockedByAI = false;
+  let precisionBlockReason = '';
 
   if (openPosition) {
-    if (openPosition.side === 'LONG' && (weightedScore < -0.15 || mlpScores.SELL > mlpScores.BUY + 0.35)) {
-      action = 'CLOSE';
-    } else if (openPosition.side === 'SHORT' && (weightedScore > 0.15 || mlpScores.BUY > mlpScores.SELL + 0.35)) {
-      action = 'CLOSE';
-    } else {
-      action = 'HOLD';
-    }
+    // IA v4.1: Do NOT exit prematurely on candle noise — let Partial TP / ATR TP / Break-Even / Stop Loss manage the trade!
+    action = 'HOLD';
+  } else if (regimeFilter && (features.atrPct || 0) < g.minAtrPct) {
+    blockedByRegime = true;
+    precisionBlockReason = `Filtro Regime ATR (${((features.atrPct || 0) * 100).toFixed(2)}% < ${(g.minAtrPct * 100).toFixed(2)}%): volatilidade comprimida.`;
+    action = 'HOLD';
+  } else if (regimeFilter && (features.emaCrosses40 ?? 0) > g.maxEmaCrosses40) {
+    blockedByRegime = true;
+    precisionBlockReason = `Filtro Anti-Serrote (${features.emaCrosses40} cruzamentos EMA/40v > ${g.maxEmaCrosses40}): mercado lateral em chop.`;
+    action = 'HOLD';
   } else {
-    // Market Regime Filter: skip weak signals when ADX shows choppy sideways market
-    if (regimeFilter && regime === 'SIDEWAYS' && Math.abs(weightedScore) < 0.24) {
+    // 3 Institutional Setups dynamically controlled by Evolved Champion DNA (IA v5.2 — Regime by ATR + Anti-Sawtooth, no ADX block)
+    const trendAlignedLong = features.ema9 > features.ema21 && features.ema21 > features.ema50 && features.macroTrend >= g.macroMin;
+    const trendAlignedShort = features.ema9 < features.ema21 && features.ema21 < features.ema50 && features.macroTrend <= -g.macroMin * 0.5;
+
+    const pureTrendLong = g.enableTrend && trendAlignedLong && features.isBullCandle && features.rsi >= g.rsiLongMin && features.rsi <= g.rsiLongMax;
+    const pureTrendShort = g.enableTrend && trendAlignedShort && features.isBearCandle && features.rsi <= g.rsiShortMax && features.rsi >= g.rsiShortMin;
+
+    const vwapLong = g.enableVwap && features.macroTrend >= g.macroMin && features.low <= features.vwap && features.price > features.vwap && features.isBullCandle && features.macdHistogram > 0;
+    const vwapShort = g.enableVwap && features.macroTrend <= -g.macroMin * 0.5 && features.high >= features.vwap && features.price < features.vwap && features.isBearCandle && features.macdHistogram < 0;
+
+    const breakoutLong = g.enableBreakout && trendAlignedLong && features.percentB > 0.85 && features.volRatio > g.volBreakoutMult;
+    const breakoutShort = g.enableBreakout && trendAlignedShort && features.percentB < 0.15 && features.volRatio > g.volBreakoutMult;
+
+    let candidate = 'HOLD';
+    if (vwapLong) { candidate = 'BUY'; setupName = 'VWAP+Macro'; }
+    else if (vwapShort) { candidate = 'SELL'; setupName = 'VWAP+Macro'; }
+    else if (pureTrendLong) { candidate = 'BUY'; setupName = 'Tendência EMA'; }
+    else if (pureTrendShort) { candidate = 'SELL'; setupName = 'Tendência EMA'; }
+    else if (breakoutLong) { candidate = 'BUY'; setupName = 'Rompimento Vol'; }
+    else if (breakoutShort) { candidate = 'SELL'; setupName = 'Rompimento Vol'; }
+
+    // IA v4.1 Surgical Precision Gates: 4h Macro Alignment, Wick Rejection, Support/Resistance Barrier, BTC Leader
+    if (candidate === 'BUY') {
+      if ((features.trend4h || 0) < 0) {
+        precisionBlockReason = 'Filtro Macro 4h: tendência macro 4h em baixa — compra contra-tendência bloqueada.';
+        candidate = 'HOLD';
+      } else if ((features.upperWickRatio || 0) > 0.45) {
+        precisionBlockReason = 'Filtro Pavio: rejeição vendedora no topo da vela (>45%).';
+        candidate = 'HOLD';
+      } else if ((features.distToResistancePct ?? 1) >= 0 && (features.distToResistancePct ?? 1) < 0.0020 && features.volRatio < 1.5) {
+        precisionBlockReason = 'Filtro Resistência: preço colado no topo recente sem volume de rompimento.';
+        candidate = 'HOLD';
+      } else if ((features.btcMomentum || 0) < -0.0025) {
+        precisionBlockReason = `Filtro Líder BTC: Bitcoin em queda (${(features.btcMomentum * 100).toFixed(2)}%) — compra bloqueada.`;
+        candidate = 'HOLD';
+      }
+    } else if (candidate === 'SELL') {
+      if ((features.trend4h || 0) > 0) {
+        precisionBlockReason = 'Filtro Macro 4h: tendência macro 4h em alta — venda contra-tendência bloqueada.';
+        candidate = 'HOLD';
+      } else if ((features.lowerWickRatio || 0) > 0.45) {
+        precisionBlockReason = 'Filtro Pavio: rejeição compradora no fundo da vela (>45%).';
+        candidate = 'HOLD';
+      } else if ((features.distToSupportPct ?? 1) >= 0 && (features.distToSupportPct ?? 1) < 0.0020 && features.volRatio < 1.5) {
+        precisionBlockReason = 'Filtro Suporte: preço colado no fundo recente sem volume de rompimento.';
+        candidate = 'HOLD';
+      } else if ((features.btcMomentum || 0) > 0.0025) {
+        precisionBlockReason = `Filtro Líder BTC: Bitcoin em alta (${(features.btcMomentum * 100).toFixed(2)}%) — venda bloqueada.`;
+        candidate = 'HOLD';
+      }
+    }
+
+    if (candidate === 'HOLD') {
+      if (!precisionBlockReason && regimeFilter && regime === 'SIDEWAYS') blockedByRegime = true;
       action = 'HOLD';
-      blockedByRegime = true;
-    } else if (allowExploration && Math.random() < brain.epsilon) {
-      isExploration = true;
-      const choices = ['BUY', 'SELL', 'HOLD'];
-      action = choices[Math.floor(Math.random() * choices.length)];
+    } else if (dna) {
+      // When a validated DNA is active, preserve 100% live-vs-backtest parity (legacy Q-Table does not veto DNA signals)
+      action = candidate;
     } else {
-      if (buyScore > sellScore && buyScore > holdScore && weightedScore > minThreshold) {
-        action = 'BUY';
-      } else if (sellScore > buyScore && sellScore > holdScore && weightedScore < -minThreshold) {
-        action = 'SELL';
-      } else {
+      // Strict Q-Table + MLP Veto (legacy fallback when no DNA is loaded)
+      const qVal = candidate === 'BUY' ? qEntry.BUY : qEntry.SELL;
+      const aiScore = candidate === 'BUY'
+        ? (mlpScores.BUY * 0.5 + qEntry.BUY * 0.5)
+        : (mlpScores.SELL * 0.5 + qEntry.SELL * 0.5);
+
+      const vetoThreshold = antiTiltActive ? 0.0 : -0.10;
+      if ((qVal < -0.10 || aiScore < vetoThreshold) && !(allowExploration && Math.random() < brain.epsilon * 0.25)) {
         action = 'HOLD';
+        blockedByAI = true;
+      } else {
+        action = candidate;
       }
     }
   }
 
   const maxScore = Math.max(buyScore, sellScore, holdScore, 0.01);
-  const rawConf = Math.min(99, Math.max(15, Math.round(Math.abs(weightedScore) * 75 + maxScore * 20)));
 
-  // Adaptive position sizing multiplier based on confidence & anti-tilt
-  let sizeMultiplier = rawConf >= 75 ? 1.2 : rawConf >= 50 ? 1.0 : 0.75;
-  if (antiTiltActive) sizeMultiplier = Math.min(sizeMultiplier, 0.5);
+  // IA v3.2: Forecast Direction & Estimated Win Probability (%) + Conviction Sizing (1x / 1.5x / 2x Sniper)
+  const dirBonus =
+    action === 'BUY'
+      ? (features.macroTrend > 0.15 ? 8 : 0) + (features.orderBookImbalance > 0.1 ? 6 : 0) + (qEntry.BUY > 0.2 ? 8 : 0) + (mlpScores.BUY > 0.2 ? 6 : 0)
+      : action === 'SELL'
+        ? (features.macroTrend < -0.15 ? 8 : 0) + (features.orderBookImbalance < -0.1 ? 6 : 0) + (qEntry.SELL > 0.2 ? 8 : 0) + (mlpScores.SELL > 0.2 ? 6 : 0)
+        : 0;
+
+  const rawConf = action !== 'HOLD'
+    ? Math.min(96, Math.max(60, Math.round(62 + Math.abs(weightedScore) * 24 + dirBonus)))
+    : Math.min(58, Math.max(15, Math.round(Math.abs(weightedScore) * 55)));
+
+  // Conviction Tier Position Sizing (capped safely — never bets 100% of account on a single trade)
+  let sizeMultiplier = 1.0;
+  let convictionTier = 'NORMAL';
+  if (action !== 'HOLD') {
+    if (rawConf >= 87 && !antiTiltActive) {
+      sizeMultiplier = 2.0; // SNIPER 2x (max 50% of account with ATR Stop Loss)
+      convictionTier = 'SNIPER 2.0x';
+    } else if (rawConf >= 76 && !antiTiltActive) {
+      sizeMultiplier = 1.5;
+      convictionTier = 'ALTA 1.5x';
+    } else {
+      sizeMultiplier = 1.0;
+      convictionTier = 'NORMAL 1.0x';
+    }
+  }
+  if (antiTiltActive) {
+    sizeMultiplier = Math.min(sizeMultiplier, 0.5);
+    convictionTier = 'DEFENSIVA 0.5x';
+  }
+
+  // Short-term Price Forecast (expected move direction & ATR target)
+  const forecastDir = weightedScore > 0.08 ? 'ALTA' : weightedScore < -0.08 ? 'BAIXA' : 'LATERAL';
+  const expectedMovePct = Number((Math.max(0.003, features.atrPct || 0.003) * 1.8 * 100).toFixed(2));
+  const forecast = {
+    direction: forecastDir,
+    expectedMovePct,
+    probability: rawConf,
+    convictionTier,
+  };
 
   const stateLabel = stateKey.replace(/_/g, ' · ');
-  const reason = blockedByRegime
-    ? `Filtro ADX (${adx.toFixed(1)}): mercado lateralizado — evitando ruído e taxas.`
-    : isExploration
-      ? `Exploração (ε=${(brain.epsilon * 100).toFixed(0)}%): testando ${action} em [${stateLabel}]`
-      : action === 'BUY'
-        ? `MLP+Q COMPRA (Sinal +${(weightedScore * 100).toFixed(0)}% | MLP=${mlpScores.BUY.toFixed(2)} | ADX=${adx.toFixed(0)})${antiTiltActive ? ' [Anti-Tilt 50%]' : ''}`
-        : action === 'SELL'
-          ? `MLP+Q VENDA (Sinal ${(weightedScore * 100).toFixed(0)}% | MLP=${mlpScores.SELL.toFixed(2)} | ADX=${adx.toFixed(0)})${antiTiltActive ? ' [Anti-Tilt 50%]' : ''}`
-          : action === 'CLOSE'
-            ? `Reversão Neural detectada (${(weightedScore * 100).toFixed(0)}%) — encerrando posição`
-            : `Aguardando confluência (${(weightedScore * 100).toFixed(0)}%) | [${stateLabel}]`;
+  const reason = openPosition
+    ? `Posição ${openPosition.side}${openPosition.symbol ? ` em ${openPosition.symbol}` : ''} protegida por Realização Parcial 50% + ATR TP + Break-Even.`
+    : precisionBlockReason
+      ? `🛡️ ${precisionBlockReason}`
+      : blockedByAI
+      ? `Veto Neural IA v3.2: bloqueou ${setupName} no estado [${stateLabel}] por histórico negativo.`
+      : blockedByRegime
+        ? `Filtro Regime (ATR ${((features.atrPct || 0) * 100).toFixed(2)}% | Serrote ${features.emaCrosses40 ?? 0} cruz./40v): aguardando tendência limpa.`
+        : action === 'BUY'
+          ? `[${convictionTier}] Setup ${setupName} COMPRA (Prob ${rawConf}% | Alvo +${expectedMovePct}% | ADX=${adx.toFixed(0)})`
+          : action === 'SELL'
+            ? `[${convictionTier}] Setup ${setupName} VENDA (Prob ${rawConf}% | Alvo -${expectedMovePct}% | ADX=${adx.toFixed(0)})`
+            : `Previsão: ${forecastDir} (~${expectedMovePct}%) | Escaneando setups institucionais [${stateLabel}]`;
 
   return {
     action,
     confidence: rawConf,
     sizeMultiplier,
+    convictionTier,
+    forecast,
     antiTiltActive,
     weightedScore,
     stateKey,

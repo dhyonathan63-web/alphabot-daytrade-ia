@@ -64,11 +64,12 @@ export function calcBollinger(closes, period = 20, mult = 2) {
 }
 
 export function calcVolumeRatio(volumes, period = 20) {
-  if (!volumes || volumes.length < 2) return 1;
-  const slice = volumes.slice(-period - 1, -1);
+  if (!volumes || volumes.length < 3) return 1;
+  const slice = volumes.slice(-period - 2, -2);
   if (slice.length === 0) return 1;
   const avg = slice.reduce((a, b) => a + b, 0) / slice.length;
-  const current = volumes[volumes.length - 1];
+  // Use max(openCandleVol, lastClosedCandleVol) so live open candles match closed-candle backtests 1:1
+  const current = Math.max(volumes[volumes.length - 1], volumes[volumes.length - 2]);
   return avg > 0 ? current / avg : 1;
 }
 
@@ -152,7 +153,7 @@ export function extractMarketFeatures(candles, extraContext = {}) {
     return null;
   }
 
-  const { macroTrend = 0, orderBookImbalance = 0 } = extraContext;
+  const { macroTrend = 0, trend4h = 0, orderBookImbalance = 0, btcMomentum = 0 } = extraContext;
 
   const closes = candles.map((c) => c.close);
   const volumes = candles.map((c) => c.volume);
@@ -160,8 +161,31 @@ export function extractMarketFeatures(candles, extraContext = {}) {
 
   const ema9Arr = calcEMASeries(closes, 9);
   const ema21Arr = calcEMASeries(closes, 21);
+  const ema50Arr = calcEMASeries(closes, Math.min(50, closes.length));
   const ema9 = ema9Arr[ema9Arr.length - 1];
   const ema21 = ema21Arr[ema21Arr.length - 1];
+  const ema50 = ema50Arr[ema50Arr.length - 1];
+
+  const lastCandle = candles[candles.length - 1];
+  const isBullCandle = lastCandle.close > lastCandle.open;
+  const isBearCandle = lastCandle.close < lastCandle.open;
+
+  // Wick Rejection & Candle Body Strength
+  const candleRange = Math.max(1e-9, lastCandle.high - lastCandle.low);
+  const bodyRatio = Math.abs(lastCandle.close - lastCandle.open) / candleRange;
+  const upperWickRatio = (lastCandle.high - Math.max(lastCandle.open, lastCandle.close)) / candleRange;
+  const lowerWickRatio = (Math.min(lastCandle.open, lastCandle.close) - lastCandle.low) / candleRange;
+
+  // Automatic Support & Resistance (Swing High / Low over last 40 candles, excluding current)
+  const srWindow = candles.slice(Math.max(0, candles.length - 41), Math.max(1, candles.length - 1));
+  let resistance = lastCandle.high;
+  let support = lastCandle.low;
+  if (srWindow.length > 0) {
+    resistance = Math.max(...srWindow.map((c) => c.high));
+    support = Math.min(...srWindow.map((c) => c.low));
+  }
+  const distToResistancePct = lastPrice > 0 ? (resistance - lastPrice) / lastPrice : 1;
+  const distToSupportPct = lastPrice > 0 ? (lastPrice - support) / lastPrice : 1;
 
   const rsi = calcRSI(closes, 14);
   const macdObj = calcMACD(closes);
@@ -169,6 +193,26 @@ export function extractMarketFeatures(candles, extraContext = {}) {
   const volRatio = calcVolumeRatio(volumes, 20);
   const atr = calcATR(candles, 14);
   const atrPct = lastPrice > 0 ? atr / lastPrice : 0;
+
+  // Rolling ATR ratio vs 50-bar baseline (detects HIGHVOL spikes > 1.85x normal volatility)
+  let atrRatio = 1.0;
+  if (candles.length >= 30) {
+    const startIdx = Math.max(14, candles.length - 50);
+    let sumTrPct = 0;
+    let countTr = 0;
+    for (let i = startIdx; i < candles.length; i++) {
+      const c = candles[i];
+      const prevClose = candles[i - 1].close;
+      const tr = Math.max(c.high - c.low, Math.abs(c.high - prevClose), Math.abs(c.low - prevClose));
+      if (c.close > 0) {
+        sumTrPct += tr / c.close;
+        countTr++;
+      }
+    }
+    const meanAtrPct = countTr > 0 ? sumTrPct / countTr : atrPct;
+    atrRatio = meanAtrPct > 0 ? atrPct / meanAtrPct : 1.0;
+  }
+  const isHighVol = atrRatio > 1.85;
   const adxObj = calcADX(candles, 14);
   const vwap = calcVWAP(candles, 60);
   const vwapDiffPct = vwap > 0 ? (lastPrice - vwap) / vwap : 0;
@@ -177,18 +221,40 @@ export function extractMarketFeatures(candles, extraContext = {}) {
   // Normalized signals in [-1, 1]
   const emaDiffPct = ema21 > 0 ? (ema9 - ema21) / ema21 : 0;
   const emaSignal = Math.max(-1, Math.min(1, emaDiffPct * 250));
-  const rsiSignal = Math.max(-1, Math.min(1, (50 - rsi) / 25));
+
+  // Smart RSI: deadzone [38..62] = 0 so RSI never fights trend-following EMA during normal momentum
+  let rsiSignal = 0;
+  if (rsi < 38) rsiSignal = Math.min(1, (38 - rsi) / 18);
+  else if (rsi > 62) rsiSignal = -Math.min(1, (rsi - 62) / 18);
+
   const macdNorm = lastPrice > 0 ? (macdObj.histogram / lastPrice) * 1500 : 0;
   const macdSignal = Math.max(-1, Math.min(1, macdNorm));
-  const bbSignal = Math.max(-1, Math.min(1, (0.5 - bb.percentB) * 2));
+
+  // Smart Bollinger: deadzone [0.25..0.75] = 0 to avoid fighting trends in the middle band
+  let bbSignal = 0;
+  if (bb.percentB < 0.25) bbSignal = Math.min(1, (0.25 - bb.percentB) * 3.5);
+  else if (bb.percentB > 0.75) bbSignal = -Math.min(1, (bb.percentB - 0.75) * 3.5);
 
   const trendDir = emaSignal + macdSignal >= 0 ? 1 : -1;
   const volStrength = Math.max(0, Math.min(1, (volRatio - 0.8) / 1.5));
   const volSignal = volStrength * trendDir;
 
-  // Regime classification
+  // Count EMA 9/21 crossovers over the last 40 candles (chop / sawtooth detector)
+  let emaCrosses40 = 0;
+  const crossStart = Math.max(1, ema9Arr.length - 40);
+  let prevEmaSign = ema9Arr[crossStart - 1] >= ema21Arr[crossStart - 1] ? 1 : -1;
+  for (let i = crossStart; i < ema9Arr.length; i++) {
+    const curSign = ema9Arr[i] >= ema21Arr[i] ? 1 : -1;
+    if (curSign !== prevEmaSign) {
+      emaCrosses40++;
+      prevEmaSign = curSign;
+    }
+  }
+
+  // Regime classification: Volatility floor (ATR >= 0.42%) + Anti-Sawtooth (<= 2 EMA crosses in 40 candles)
+  // ADX is kept as an informational feature only (removed from regime blocking).
   const adxNorm = Math.max(-1, Math.min(1, (adxObj.adx - 20) / 30));
-  const regime = adxObj.adx >= 22 ? 'TRENDING' : 'SIDEWAYS';
+  const regime = atrPct >= 0.0042 && emaCrosses40 <= 2 ? 'TRENDING' : 'SIDEWAYS';
 
   // Continuous 8-dim feature vector for MLP Neural Network
   const featureVector = [
@@ -212,8 +278,22 @@ export function extractMarketFeatures(candles, extraContext = {}) {
 
   return {
     price: lastPrice,
+    open: lastCandle.open,
+    high: lastCandle.high,
+    low: lastCandle.low,
+    isBullCandle,
+    isBearCandle,
+    bodyRatio,
+    upperWickRatio,
+    lowerWickRatio,
+    resistance,
+    support,
+    distToResistancePct,
+    distToSupportPct,
+    btcMomentum,
     ema9,
     ema21,
+    ema50,
     rsi,
     macd: macdObj.macd,
     macdSignalLine: macdObj.signal,
@@ -225,11 +305,15 @@ export function extractMarketFeatures(candles, extraContext = {}) {
     volRatio,
     atr,
     atrPct,
+    atrRatio,
+    isHighVol,
+    emaCrosses40,
     adx: adxObj.adx,
     vwap,
     vwapSignal,
     regime,
     macroTrend,
+    trend4h,
     orderBookImbalance,
     featureVector,
     stateKey,

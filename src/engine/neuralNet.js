@@ -6,7 +6,7 @@
 const INPUT_SIZE = 8;
 const HIDDEN_SIZE = 12;
 const OUTPUT_SIZE = 3; // 0: BUY, 1: SELL, 2: HOLD
-const MAX_REPLAY_BUFFER = 400;
+const MAX_REPLAY_BUFFER = 25000;
 
 function randWeight(scale) {
   return Number(((Math.random() * 2 - 1) * scale).toFixed(5));
@@ -128,14 +128,14 @@ export function recordAndReplay(net, experience, gamma = 0.88, lr = 0.025) {
   const batch = [];
   if (experience) batch.push(experience);
 
-  // Sample up to 16 past experiences (half prioritized by |reward|, half random)
+  // Sample up to 24 past experiences (half prioritized by |reward|, half random from massive memory)
   const buf = cloned.replayBuffer;
   if (buf.length > 1) {
     const sortedByImpact = [...buf].sort((a, b) => Math.abs(b.reward) - Math.abs(a.reward));
-    const topK = sortedByImpact.slice(0, Math.min(8, sortedByImpact.length));
+    const topK = sortedByImpact.slice(0, Math.min(12, sortedByImpact.length));
     batch.push(...topK);
 
-    for (let k = 0; k < Math.min(8, buf.length); k++) {
+    for (let k = 0; k < Math.min(12, buf.length); k++) {
       batch.push(buf[Math.floor(Math.random() * buf.length)]);
     }
   }

@@ -6,7 +6,7 @@
  * - Telegram Push Alerts
  */
 
-export function analyzePerformanceLocally({ brain, trades, blindMetrics, config }) {
+export function analyzePerformanceLocally({ brain, trades, blindMetrics, config, liveStats }) {
   const closed = trades || [];
   let grossProfit = 0;
   let grossLoss = 0;
@@ -29,15 +29,18 @@ export function analyzePerformanceLocally({ brain, trades, blindMetrics, config 
   const dd = blindMetrics ? blindMetrics.maxDrawdownPct : 0;
   const winRate = brain.totalTrades > 0 ? (brain.wins / brain.totalTrades) * 100 : 0;
 
-  // Readiness criteria before moving from Testnet to Real Money
+  const liveTrades = Number(liveStats?.binanceTotal || 0);
+  const livePF = Number(liveStats?.binancePF || 0);
+
+  // Readiness criteria before moving from Testnet to Real Money (requires BOTH offline AND 30+ live Testnet trades!)
   const checks = [
     {
-      label: 'Experiência Mínima (≥ 200 operações aprendidas)',
+      label: 'Experiência Mínima Offline (≥ 200 operações aprendidas)',
       passed: brain.totalTrades >= 200,
       value: `${brain.totalTrades} / 200`,
     },
     {
-      label: 'Profit Factor ≥ 1.50 (Ganha $1.50+ para cada $1 perdido)',
+      label: 'Profit Factor Offline ≥ 1.50 (Ganha $1.50+ para cada $1 perdido)',
       passed: pf >= 1.5,
       value: pf.toFixed(2),
     },
@@ -47,14 +50,26 @@ export function analyzePerformanceLocally({ brain, trades, blindMetrics, config 
       value: blindMetrics ? `${dd.toFixed(2)}%` : 'Execute 1 treino',
     },
     {
-      label: 'Taxa de Acerto Saudável (≥ 52% com alvo 1:2)',
+      label: 'Taxa de Acerto Offline Saudável (≥ 52%)',
       passed: winRate >= 52,
       value: `${winRate.toFixed(1)}%`,
+    },
+    {
+      label: 'Amostra Mínima Ao Vivo na Binance Testnet (≥ 30 operações)',
+      passed: liveTrades >= 30,
+      value: `${liveTrades} / 30`,
+    },
+    {
+      label: 'Profit Factor Ao Vivo na Testnet ≥ 1.25 (com 30+ ops)',
+      passed: liveTrades >= 30 && livePF >= 1.25,
+      value: liveTrades >= 30 ? livePF.toFixed(2) : `Aguardando (${liveTrades}/30)`,
     },
   ];
 
   const passedCount = checks.filter((c) => c.passed).length;
-  const readinessScore = Math.round((passedCount / checks.length) * 100);
+  const rawScore = Math.round((passedCount / checks.length) * 100);
+  // Hard cap: NEVER report 100% ready before 30+ live Binance Testnet trades!
+  const readinessScore = liveTrades < 30 ? Math.min(67, rawScore) : rawScore;
 
   const tips = [];
   const recommendedSettings = {};
@@ -68,9 +83,8 @@ export function analyzePerformanceLocally({ brain, trades, blindMetrics, config 
     recommendedSettings.useDynamicATR = true;
   }
   if (stopLosses > takeProfits * 1.5 && closed.length >= 6) {
-    tips.push('Muitos Stop Loss acionados cedo demais. Recomendo aumentar levemente o Stop Loss ou mudar o tempo gráfico para 5m.');
-    recommendedSettings.stopLossPct = Math.min(0.6, Number((config.stopLossPct + 0.1).toFixed(2)));
-    recommendedSettings.takeProfitPct = Math.min(1.2, Number((config.takeProfitPct + 0.2).toFixed(2)));
+    tips.push('Muitos Stop Loss acionados cedo demais. Mantenha o tempo gráfico em 15m com ATR Dinâmico ativado (1,9x ATR).');
+    recommendedSettings.useDynamicATR = true;
   }
   if (brain.totalTrades < 200) {
     tips.push(`A IA ainda está jovem (${brain.totalTrades} trades). Deixe o "Treino Contínuo" rodando até passar de 200 operações e testar na Binance Testnet.`);
@@ -99,9 +113,6 @@ export function analyzePerformanceLocally({ brain, trades, blindMetrics, config 
  */
 export async function askMetaLlamaSupervisor(groqApiKey, payload) {
   const key = String(groqApiKey || '').trim();
-  if (!key) {
-    throw new Error('Informe sua chave gratuita da Groq (console.groq.com) para consultar a IA Meta Llama 3.3.');
-  }
 
   const { symbol, timeframe, brain, audit, blindMetrics, recentTrades } = payload;
   const topWeights = Object.entries(brain.weights || {})
@@ -121,6 +132,25 @@ Analise os dados atuais abaixo e dê um diagnóstico objetivo em português do B
 
 Diga: (1) Nota de 0 a 10 para o momento atual, (2) Principal ponto fraco detectado, (3) 2 ajustes práticos de risco/timeframe/indicadores para melhorar o Profit Factor, (4) Se já está pronto para Binance Testnet ou dinheiro real.`;
 
+  // 1. Try local secure backend proxy (/api/supervisor/llama) when running locally
+  if (!key) {
+    try {
+      const localRes = await fetch('/api/supervisor/llama', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt }),
+      });
+      if (localRes.ok) {
+        const localData = await localRes.json();
+        if (localData.ok && localData.reply) return localData.reply;
+      }
+    } catch {
+      // fall through to require key on static hosting
+    }
+    throw new Error('Informe sua chave gratuita da Groq (console.groq.com) para consultar a IA Meta Llama 3.3.');
+  }
+
+  // 2. Direct Groq API call (works on GitHub Pages / mobile browser too)
   const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
     method: 'POST',
     headers: {
@@ -128,11 +158,11 @@ Diga: (1) Nota de 0 a 10 para o momento atual, (2) Principal ponto fraco detecta
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      model: 'llama-3.3-70b-versatile',
+      model: 'openai/gpt-oss-120b',
       temperature: 0.4,
-      max_tokens: 450,
+      max_tokens: 600,
       messages: [
-        { role: 'system', content: 'Você é o Supervisor IA (Meta Llama 3.3) de um robô de Day Trade. Seja direto, técnico, realista sobre risco e fale em português.' },
+        { role: 'system', content: 'Você é o Supervisor IA (120B via Groq) de um robô de Day Trade. Seja direto, técnico, realista sobre risco e fale em português.' },
         { role: 'user', content: prompt },
       ],
     }),

@@ -11,6 +11,12 @@ node_modules
 dist
 dist-ssr
 *.local
+.env
+.env.*
+data/
+omega-daytrade-ai/data/
+*.apk
+android/
 
 # Editor directories and files
 .vscode/*
