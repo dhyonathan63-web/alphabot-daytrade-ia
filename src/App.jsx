@@ -321,12 +321,14 @@ export default function App() {
         // Auto-pretrain on first launch if brain has 0 trades so it starts smart immediately
         if (stateRef.current.brain.totalTrades === 0 && hist.length >= 60) {
           const pre = trainOnHistoricalCandles(stateRef.current.brain, hist, {
+            historyKey: symbol + ':' + timeframe,
             stopLossPct: stateRef.current.stopLossPct / 100,
             takeProfitPct: stateRef.current.takeProfitPct / 100,
             feePerSide: FEE_PER_SIDE,
             initialBalance: stateRef.current.initialBalance,
             positionSizePct: stateRef.current.positionSizePct / 100,
           });
+          stateRef.current = {...stateRef.current,brain:pre.brain};
           setBrain(pre.brain);
           if (pre.trades && pre.trades.length > 0) {
             const tagged = pre.trades.map((t) => ({ ...t, symbol, source: 'TREINO' }));
@@ -451,7 +453,8 @@ export default function App() {
     setTrainingSummary(null);
     try {
       const hist500 = await fetchHistoricalCandles(symbol, timeframe, 500);
-      const result = trainOnHistoricalCandles(brain, hist500, {
+      const result = trainOnHistoricalCandles(stateRef.current.brain, hist500, {
+        historyKey: symbol + ':' + timeframe,
         stopLossPct: stopLossPct / 100,
         takeProfitPct: takeProfitPct / 100,
         useDynamicATR,
@@ -460,6 +463,11 @@ export default function App() {
         initialBalance,
         positionSizePct: positionSizePct / 100,
       });
+      if (!result.newBars) {
+        setTrainingSummary({noNewBars:true});
+        return;
+      }
+      stateRef.current = {...stateRef.current,brain:result.brain};
       setBrain(result.brain);
       if (result.blindMetrics) setBlindMetrics(result.blindMetrics);
       if (result.trades && result.trades.length > 0) {
@@ -470,11 +478,6 @@ export default function App() {
           source: 'TREINO',
         }));
         setTrades((prev) => [...tagged, ...prev].slice(0, 120));
-      }
-      if (result.equityCurve && result.equityCurve.length > 1) {
-        setEquityHistory(
-          result.equityCurve.slice(-40).map((pt) => ({ label: `T${pt.step}`, equity: pt.equity }))
-        );
       }
       setTrainingSummary({
         trades: result.tradesCount,
@@ -519,6 +522,7 @@ export default function App() {
         if (cancelled) return;
         const s = stateRef.current;
         const res = trainOnHistoricalCandles(s.brain, hist, {
+          historyKey: target.sym + ':' + target.tf,
           stopLossPct: s.stopLossPct / 100,
           takeProfitPct: s.takeProfitPct / 100,
           useDynamicATR: s.useDynamicATR,
@@ -527,6 +531,11 @@ export default function App() {
           initialBalance: s.initialBalance,
           positionSizePct: s.positionSizePct / 100,
         });
+        if (!res.newBars) {
+          setContinuousStatus(target.sym + ' ' + target.tf + ': sem velas novas para treino.');
+          return;
+        }
+        stateRef.current = {...stateRef.current,brain:res.brain};
         setBrain(res.brain);
         if (res.blindMetrics) setBlindMetrics(res.blindMetrics);
         if (res.trades && res.trades.length > 0) {
@@ -539,7 +548,7 @@ export default function App() {
           setTrades((prev) => [...tagged, ...prev].slice(0, 120));
         }
         setContinuousStatus(
-          `Ciclo ${cycleIdx} (${target.sym} ${target.tf}): +${res.tradesCount} operações aprendidas | Geração #${res.brain.generation}`
+          `Ciclo ${cycleIdx} (${target.sym} ${target.tf}): ${res.newBars} velas novas · +${res.tradesCount} operações aprendidas | Geração #${res.brain.generation}`
         );
       } catch {
         setContinuousStatus(`Aguardando próximo ciclo (${target.sym})...`);
@@ -717,7 +726,7 @@ export default function App() {
   const handleSendTelegram = async () => {
     setTgStatus('Enviando...');
     try {
-      const msg = `*AlphaBot IA (${symbol} ${timeframe})*\nGeração #${brain.generation} | Win Rate: ${localAudit.winRate}%\nProfit Factor: ${localAudit.profitFactor} | Drawdown Cego: ${localAudit.maxDrawdownPct}%\nCritérios do treino demo: ${localAudit.readinessScore}%`;
+      const msg = `*AlphaBot IA (${symbol} ${timeframe})*\nGeração #${brain.generation} | Win Rate: ${localAudit.winRate}%\nProfit Factor: ${localAudit.profitFactor} | Queda no replay: ${localAudit.maxDrawdownPct}%\nCritérios do treino demo: ${localAudit.readinessScore}%`;
       await sendTelegramAlert(tgToken, tgChatId, msg);
       setTgStatus('Alerta enviado para seu Telegram!');
     } catch (err) {
@@ -990,7 +999,8 @@ export default function App() {
             <div className="flex items-center gap-2">
               <Sparkles className="w-4 h-4 text-indigo-400" />
               <span>
-                <strong>Treinamento em 500 velas reais concluído!</strong> {trainingSummary.trades} operações simuladas &middot; Saldo final simulado: <strong>{formatUSD(trainingSummary.finalBalance)}</strong> ({trainingSummary.pnlPct >= 0 ? '+' : ''}{trainingSummary.pnlPct.toFixed(2)}%) &middot; Memória: <strong>{trainingSummary.statesCount} estados aprendidos</strong>.
+                {trainingSummary.noNewBars ? <strong>Sem velas fechadas novas para o treino deste par e intervalo.</strong> :
+                  <><strong>Treino histórico concluído.</strong> {trainingSummary.trades} operações aprendidas &middot; Saldo estimado do replay: <strong>{formatUSD(trainingSummary.finalBalance)}</strong> ({trainingSummary.pnlPct >= 0 ? '+' : ''}{trainingSummary.pnlPct.toFixed(2)}%) &middot; Memória: <strong>{trainingSummary.statesCount} estados</strong>.</>}
               </span>
             </div>
             <button onClick={() => setTrainingSummary(null)} className="text-slate-400 hover:text-white">&times;</button>

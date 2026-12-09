@@ -27,6 +27,7 @@ export async function fetchHistoricalCandles(symbol = 'BTCUSDT', interval = '1m'
   const raw = await res.json();
   return raw.map((k) => ({
     time: k[0],
+    isClosed: Number(k[6]) < Date.now(),
     timeLabel: new Date(k[0]).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
     open: parseFloat(k[1]),
     high: parseFloat(k[2]),

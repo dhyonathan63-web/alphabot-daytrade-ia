@@ -49,6 +49,7 @@ export function simulateSlice(initialBrain, candles, config, shouldLearn = true)
     feePerSide = 0.0005,
     extraRoundTrip = 0,
     minBuyScore = 0,
+    fromTime = -Infinity,
     initialBalance = 1000,
     positionSizePct = 0.25,
   } = config;
@@ -58,6 +59,11 @@ export function simulateSlice(initialBrain, candles, config, shouldLearn = true)
   let openPos = null;
   const trades = [];
   const equityCurve = [{ step: 0, equity: initialBalance }];
+  const roundTrip = feePerSide * 2 + extraRoundTrip;
+  const mark = (pos, price) => pos.notional * (price / pos.entryPrice - 1 - roundTrip);
+  const snapshot = price => equityCurve.push({step:equityCurve.length,
+    equity:balance + (openPos ? mark(openPos, price) : 0)});
+  let terminalMark = null;
 
   const allCloses = candles.map((c) => c.close);
   const macroEmaFast = calcEMASeries(allCloses, 35);
@@ -66,6 +72,7 @@ export function simulateSlice(initialBrain, candles, config, shouldLearn = true)
   for (let i = 35; i < candles.length; i++) {
     const windowCandles = candles.slice(Math.max(0, i - 60), i + 1);
     const currentCandle = candles[i];
+    if (currentCandle.time < fromTime) continue;
     const price = currentCandle.close;
 
     const macroDiff = macroEmaSlow[i] > 0 ? (macroEmaFast[i] - macroEmaSlow[i]) / macroEmaSlow[i] : 0;
@@ -115,15 +122,16 @@ export function simulateSlice(initialBrain, candles, config, shouldLearn = true)
         if (shouldLearn) {
           brain = learnFromTrade(brain, closedTrade, features);
         }
-        equityCurve.push({ step: trades.length, equity: Number(balance.toFixed(2)) });
         openPos = null;
+        snapshot(price);
         continue;
       }
     }
 
-    if (!openPos) {
+    if (!openPos && i < candles.length - 1) {
       // Fee-safety check: skip if volatility is too tiny to cover 2x round-trip fees
       if (useDynamicATR && features.atrPct > 0 && features.atrPct < feePerSide * 2) {
+        snapshot(price);
         continue;
       }
 
@@ -154,10 +162,15 @@ export function simulateSlice(initialBrain, candles, config, shouldLearn = true)
         };
       }
     }
+    snapshot(price);
   }
 
+  if (openPos) {
+    const candle = candles.at(-1);
+    terminalMark = { pnlUsd: Number(mark(openPos,candle.close).toFixed(2)), time:candle.timeLabel };
+  }
   const metrics = computeMetrics(trades, equityCurve, initialBalance);
-  return { brain, trades, equityCurve, metrics };
+  return { brain, trades, equityCurve, metrics: {...metrics, terminalMark} };
 }
 
 /**
@@ -167,22 +180,22 @@ export function simulateSlice(initialBrain, candles, config, shouldLearn = true)
  * - Reports Profit Factor, Max Drawdown, Win Rate, and Out-of-Sample PnL.
  */
 export function trainOnHistoricalCandles(initialBrain, candles, config) {
-  const splitIdx = Math.max(80, Math.floor(candles.length * 0.7));
-  const trainCandles = candles.slice(0, splitIdx);
-  const blindCandles = candles.slice(Math.max(0, splitIdx - 35)); // include 35-candle warmup
-
-  const trainRun = simulateSlice(initialBrain, trainCandles, config, true);
-  const blindRun = simulateSlice(trainRun.brain, blindCandles, config, false);
-
-  saveBrain(trainRun.brain);
-
-  return {
-    brain: trainRun.brain,
-    finalBalance: blindRun.metrics.finalBalance,
-    tradesCount: trainRun.metrics.tradesCount + blindRun.metrics.tradesCount,
-    trainMetrics: trainRun.metrics,
-    blindMetrics: blindRun.metrics,
-    trades: [...blindRun.trades.slice(-15), ...trainRun.trades.slice(-15)].reverse(),
-    equityCurve: blindRun.equityCurve.length > 1 ? blindRun.equityCurve : trainRun.equityCurve,
-  };
+  const key = config.historyKey;
+  if (!/^[A-Z0-9]{1,16}:(1m|5m|15m)$/.test(key || '')) throw new Error('Histórico sem par e intervalo válidos.');
+  const closed = candles.filter(c=>c.isClosed!==false && Number.isSafeInteger(c.time))
+    .toSorted((a,b)=>a.time-b.time).filter((c,i,a)=>!i || c.time!==a[i-1].time);
+  const splitIdx = Math.max(80, Math.floor(closed.length * 0.7));
+  const cursor=initialBrain.historyCursor?.[key] ?? -Infinity;
+  const trainCandles = closed.slice(0, splitIdx);
+  const eligible=trainCandles.slice(35).filter(c=>c.time>cursor);
+  if (closed.length <= splitIdx || !eligible.length)
+    return {brain:initialBrain, newBars:0, tradesCount:0,trades:[]};
+  const preview = closed.slice(Math.max(0,splitIdx-35));
+  const trained=simulateSlice(initialBrain,trainCandles,{...config,fromTime:eligible[0].time},true);
+  const brain={...trained.brain,historyCursor:{...initialBrain.historyCursor,[key]:eligible.at(-1).time}};
+  const checked=simulateSlice(brain,preview,config,false);
+  saveBrain(brain);
+  return {brain,newBars:eligible.length,finalBalance:checked.metrics.finalBalance,
+    tradesCount:trained.trades.length,trainMetrics:trained.metrics,blindMetrics:checked.metrics,
+    trades:trained.trades.slice(-15).reverse(),equityCurve:checked.equityCurve};
 }

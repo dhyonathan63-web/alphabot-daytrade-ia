@@ -20,4 +20,16 @@ A auditora treina uma regressão logística local com os sinais de entrada de op
 O painel compara o erro de previsão com a frequência das vitórias no treino. Mede a taxa de operações vencedoras, lucro líquido, queda do saldo e sensibilidade a +0,05% por operação. O placar antigo do treino não é uma estimativa de probabilidade nem autorização para produção. Pelo critério de Spot, sinais de venda não abrem posição vendida no simulador. Nenhuma dessas checagens liga execução na Binance.
 
 Com `node --test auditor.test.js broker.test.js`, rode os testes locais.
-O utilitário `node avaliar-spot.mjs caminho.json` compara o filtro experimental com a regra base em blocos cronológicos, usando arquivo de velas BTCUSDT de 5 min no formato da API pública da Binance. O filtro experimental não está ativo no app. O replay pressupõe execução no fechamento e não modela livro de ofertas, preenchimentos parciais ou posições em aberto no fim de cada bloco.
+O utilitário `node avaliar-spot.mjs caminho.json` compara o filtro experimental com a regra base em blocos cronológicos, usando arquivo de velas BTCUSDT de 5 min no formato da API pública da Binance. O filtro experimental não está ativo no app. O replay pressupõe execução no fechamento e não modela livro de ofertas, preenchimentos parciais; posições abertas entram no saldo pelo último fechamento com custos estimados, sem contar como acerto.
+
+### Validação independente: BTC/USDT, novembro de 2026
+O `avaliar-arquivo-spot.mjs` usa o [arquivo público de 5 minutos](https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/5m/BTCUSDT-5m-2026-11.zip). Verificamos o SHA-256 com o arquivo CHECKSUM da Binance e 8.640 velas sem lacunas. São quatro janelas de teste sem sobreposição (3 a 30/11) e dois dias anteriores de treino para cada versão congelada. Cada janela começa com 1.000 USDT fictícios. O resultado do filtro de 0,18 é comparativo; ele não foi ativado no app.
+
+| Estratégia | Operações vencedoras | Soma do resultado das quatro janelas | Maior queda em uma janela |
+| --- | ---: | ---: | ---: |
+| Regra base | 16/45 (35,6%) | −8,62 USDT | 0,51% |
+| Mesmas entradas, +0,05% de custo de ida e volta | 15/45 (33,3%) | −12,22 USDT | 0,57% |
+| Filtro seletivo | 10/30 (33,3%) | −7,00 USDT | 0,49% |
+| Não operar | 0 operações | 0,00 USDT | 0% |
+
+A auditoria de novembro não usa o diário do navegador nem o piloto de dezembro. Continua sendo um replay de apenas um ativo com execução aproximada ao fechamento. A meta de 70% não foi atingida; nenhuma ordem foi enviada.
