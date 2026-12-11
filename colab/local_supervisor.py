@@ -1,6 +1,7 @@
 """Loopback-only read-only dashboard; optionally starts a local research worker."""
 import argparse, json, sys, subprocess, threading
 from pathlib import Path
+from urllib.parse import urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE=Path(__file__).resolve().parent
 p=argparse.ArgumentParser()
@@ -11,7 +12,8 @@ root=args.root.resolve()
 root.mkdir(parents=True,exist_ok=True)
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path=='/status':
+        route = urlsplit(self.path).path
+        if route=='/status':
             result={}
             for worker in ('local','colab'):
                 path=root/'arena_v4'/worker/'latest.json'
@@ -19,7 +21,7 @@ class Handler(BaseHTTPRequestHandler):
                 except (OSError,ValueError): result[worker]=None
             data=json.dumps(result,ensure_ascii=False).encode('utf8')
             mime='application/json; charset=utf-8'
-        elif self.path in ('/','/arena-colab.html'):
+        elif route in ('/','/arena-colab.html'):
             data=(HERE/'arena_v4.html').read_bytes(); mime='text/html; charset=utf-8'
         else:
             self.send_error(404); return
