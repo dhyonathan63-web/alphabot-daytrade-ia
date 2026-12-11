@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AlphaBot | Arena V4</title>
+<style>body{margin:0;background:#0c1422;color:#edf4ff;font:15px system-ui}main{max-width:1150px;margin:auto;padding:22px}h1{margin:0}small{color:#a7b7ce}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}.card,section{background:#18263a;border-radius:12px;padding:15px;margin:8px 0}.card strong{display:block;font-size:26px;margin-top:6px}section{overflow:auto}table{border-collapse:collapse;width:100%;min-width:500px}td,th{padding:9px;text-align:left;border-bottom:1px solid #34435a}.bar{height:12px;background:#34435a;border-radius:8px;overflow:hidden}.fill{height:100%;background:#36c391}a{color:#80caff}</style>
+<main><h1>AlphaBot · Arena V4</h1><p><small>Pesquisa simulada • Sem ordens • Atualização a cada 5 segundos</small></p><div id="app">Conectando ao supervisor local…</div><p><a href="http://localhost:5174/">Voltar ao AlphaBot</a> · <a href="https://colab.research.google.com/github/dhyonathan63-web/alphabot-daytrade-ia/blob/colab-lab-seguro/colab/AlphaBot_Arena_V4.ipynb" target="_blank" rel="noopener">Abrir Colab</a></p></main>
+<script>
+const el=document.getElementById('app');
+const esc=v=>String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pct=v=>Number.isFinite(v)?(100*v).toFixed(2)+'%':'—';
+const num=v=>Number.isFinite(v)?v.toFixed(2):'—';
+const cards=items=>'<div class="grid">'+items.map(([l,v])=>'<div class="card"><small>'+esc(l)+'</small><strong>'+esc(v)+'</strong></div>').join('')+'</div>';
+function panel(name,s){
+ if(!s)return '<section><h2>'+name+'</h2><p>Sem relatório disponível nesta pasta. O Drive para computador precisa estar sincronizado para mostrar a sessão Colab.</p></section>';
+ const b=s.best||{}, baseline=s.baseline_v3||{};
+ const age=(Date.now()-Date.parse(s.updated_at))/1000;
+ const stale=age>120?'Último estado salvo; não confirma atividade atual.':'Relatório recente.';
+ let rows=(s.history||[]).slice(-16).reverse().map(x=>'<tr><td>'+esc(x.generation)+'</td><td>'+esc(x.model)+'</td><td>'+esc(x.trades)+'</td><td>'+pct(x.win_rate)+'</td><td>'+num(x.pf)+'</td><td>'+pct(x.net)+'</td><td>'+esc(x.error|| (x.improved?'Novo melhor':'Avaliado'))+'</td></tr>').join('');
+ return '<section><h2>'+name+'</h2><p>'+esc(s.status)+' · '+esc(s.detail)+' · '+esc(s.month)+'</p><small>'+esc(s.updated_at)+' · '+stale+'</small>'+cards([['Experimento',s.generation+' / '+s.total],['Melhor modelo',b.model],['Operações',b.trades],['Ganhos / perdas',b.wins===undefined?'—':b.wins+' / '+b.losses],['Acerto',pct(b.win_rate)],['Pior janela',pct(b.worst_win_rate)],['Profit Factor mínimo',num(b.pf)],['Retorno médio por ativo',pct(b.net)],['Drawdown',pct(b.drawdown)],['V3 referência',pct(baseline.win_rate)]])+'<p>Meta de desenvolvimento: 70% em ambas as janelas</p><div class="bar"><div class="fill" style="width:'+Math.max(0,Math.min(100,(b.worst_win_rate||0)/.7*100))+'%"></div></div><h3>Últimos experimentos</h3><table><tr><th>Geração</th><th>Modelo</th><th>Ops</th><th>Acerto</th><th>PF</th><th>Retorno</th><th>Resultado</th></tr>'+rows+'</table></section>';
+}
+let busy=false;
+async function refresh(){if(busy)return;busy=true;try{const r=await fetch('http://127.0.0.1:5175/status',{cache:'no-store'});if(!r.ok)throw Error(r.status);const d=await r.json();el.innerHTML=panel('Computador',d.local)+panel('Google Colab',d.colab)+'<small>Janelas históricas de desenvolvimento, não validação futura. Retornos por ativo, não carteira.</small>';}catch(e){el.textContent='Supervisor indisponível. Inicie o executor V4 no computador (porta 5175).';}finally{busy=false;}}
+refresh();setInterval(refresh,5000);
+</script></html>
