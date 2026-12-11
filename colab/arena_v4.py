@@ -192,6 +192,16 @@ QUEUE=[
  ('xgboost',{'max_depth':2,'n_estimators':300}),
  ('lightgbm',{'num_leaves':7,'n_estimators':300}),
 ]
+LOCAL_QUEUE=[
+ ('logistic',{'C':.03}),('hist',{'max_leaf_nodes':11,'max_iter':150}),
+ ('mlp',{'hidden_layer_sizes':(48,16),'alpha':.003}),
+ ('xgboost',{'max_depth':4,'n_estimators':180}),
+ ('lightgbm',{'num_leaves':21,'n_estimators':180}),
+ ('extra_trees',{'max_depth':12,'min_samples_leaf':150}),
+ ('logistic',{'C':3.}),('hist',{'max_leaf_nodes':23,'max_iter':220}),
+ ('mlp',{'hidden_layer_sizes':(24,12),'alpha':.02}),
+ ('extra_trees',{'max_depth':8,'min_samples_leaf':80}),
+]
 def make_model(family,p,gpu):
     if family=='logistic': return make_pipeline(StandardScaler(),LogisticRegression(max_iter=300,**p))
     if family=='hist': return HistGradientBoostingClassifier(random_state=SEED,**p)
@@ -207,6 +217,7 @@ def make_model(family,p,gpu):
 
 def run(root,worker='local',last_month='2026-11',gpu=False,callback=None):
     global CACHE
+    queue=LOCAL_QUEUE if worker=='local' else QUEUE
     root=Path(root); CACHE=root/'public_klines'; CACHE.mkdir(parents=True,exist_ok=True)
     out=root/'arena_v4'/worker/last_month; out.mkdir(parents=True,exist_ok=True)
     latest=root/'arena_v4'/worker/'latest.json'
@@ -215,7 +226,7 @@ def run(root,worker='local',last_month='2026-11',gpu=False,callback=None):
         write_json(out/'status.json',s); write_json(latest,s)
         if callback: callback(s)
         else: print(status,detail,flush=True)
-    state=dict(version=4,worker=worker,month=last_month,generation=0,total=len(QUEUE),
+    state=dict(version=4,worker=worker,month=last_month,generation=0,total=len(queue),
         history=[],best=None,mode='RESEARCH_ONLY',target=TARGET)
     if (out/'status.json').exists():
         state=json.loads((out/'status.json').read_text(encoding='utf8'))
@@ -224,7 +235,7 @@ def run(root,worker='local',last_month='2026-11',gpu=False,callback=None):
             return state
     publish(state,'CARREGANDO_DADOS')
     train,dev,split=load_data(last_month)
-    protocol=dict(**split,features=FEATURES,queue=json.loads(json.dumps(QUEUE)),fee=FEE,slippage=SLIPPAGE,
+    protocol=dict(**split,features=FEATURES,queue=json.loads(json.dumps(queue)),fee=FEE,slippage=SLIPPAGE,
         exposure=EXPOSURE,target=TARGET,min_total=MIN_TOTAL,min_window=MIN_WINDOW,min_pf=MIN_PF,max_dd=MAX_DD,
         seed=SEED,script_sha=sha(Path(__file__)))
     if 'protocol' in state and state['protocol']!=protocol: raise RuntimeError('Protocolo alterado; use nova pasta de pesquisa.')
@@ -247,12 +258,12 @@ def run(root,worker='local',last_month='2026-11',gpu=False,callback=None):
         except Exception as e:
             state['baseline_note']=type(e).__name__+': '+str(e)[:300]
         publish(state,'BASELINE_CONFERIDA')
-    for i,(family,p) in enumerate(QUEUE,1):
+    for i,(family,p) in enumerate(queue,1):
         if i<=state['generation']: continue
         if (root/'arena_v4'/worker/'STOP').exists():
             publish(state,'PAUSADO_MANUALMENTE','Remova o arquivo STOP para retomar.')
             return state
-        publish(state,'TREINANDO',f'{i}/{len(QUEUE)} — {family}')
+        publish(state,'TREINANDO',f'{i}/{len(queue)} — {family}')
         try:
             with threadpool_limits(limits=2):
                 model=make_model(family,p,gpu)
