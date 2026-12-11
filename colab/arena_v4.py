@@ -110,17 +110,25 @@ def prepare(df,symbol):
 
 FEATURES=BASE_FEATURES+['trend96','vol96','vol_ratio','distance_high','distance_low','volume96','hour_sin','hour_cos']
 
-def load_data(last_month):
+def load_data(last_month,progress=None):
     months=pd.period_range('2024-01',last_month,freq='M')
     end=(pd.Period(last_month,freq='M')+1).start_time.tz_localize('UTC')
-    idx=pd.date_range('2024-01-01',end,freq='15min',inclusive='left',tz='UTC')
+    idx=pd.date_range(pd.Timestamp('2024-01-01',tz='UTC'),end,freq='15min',inclusive='left')
     all_frames=[]
+    done=0; total=len(SYMBOLS)*len(months)
     for sym in SYMBOLS:
-        frame=pd.concat([fetch_month(sym,str(m)) for m in months]).sort_index()
+        frames=[]
+        for m in months:
+            if progress: progress(f'{done}/{total} arquivos verificados | {sym} {m} | {100*done/total:.1f}%')
+            frames.append(fetch_month(sym,str(m)))
+            done+=1
+            if progress: progress(f'{done}/{total} arquivos verificados | {sym} {m} | {100*done/total:.1f}%')
+        frame=pd.concat(frames).sort_index()
         if frame.index.duplicated().any() or not frame.index.isin(idx).all():
             raise ValueError('Unexpected candle timestamps: '+sym)
         all_frames.append(prepare(frame.reindex(idx),sym))
         print(sym,len(frame),'candles',flush=True)
+    if progress: progress(f'{done}/{total} arquivos verificados | preparando indicadores e janelas')
     dataset=pd.concat(all_frames).sort_index(kind='stable')
     # Last two completed six-ish month blocks are development, never independent test.
     split2=end-pd.DateOffset(months=5)
@@ -153,7 +161,7 @@ def evaluate(dev,predictions):
     blocks=[]
     for df,p in zip(dev,predictions):
         z=df[['symbol','net','end']].copy(); z['p']=p
-        blocks.append([(sym,g.index.asi8,g.end.astype('int64').to_numpy(),g.net.to_numpy(),g.p.to_numpy())
+        blocks.append([(sym,g.index.as_unit('ns').asi8,pd.DatetimeIndex(g.end).as_unit('ns').asi8,g.net.to_numpy(),g.p.to_numpy())
                        for sym,g in z.groupby('symbol',sort=True)])
     results=[]
     for th in (.45,.50,.55,.60,.65,.70,.75,.80,.85):
@@ -234,7 +242,11 @@ def run(root,worker='local',last_month='2026-11',gpu=False,callback=None):
             publish(state,state['status'],'Resultado preservado; aguarda novos dados ou validação independente.')
             return state
     publish(state,'CARREGANDO_DADOS')
-    train,dev,split=load_data(last_month)
+    try:
+        train,dev,split=load_data(last_month,lambda detail:publish(state,'CARREGANDO_DADOS',detail))
+    except Exception as e:
+        publish(state,'ERRO_DADOS',type(e).__name__+': '+str(e)[:500])
+        raise
     protocol=dict(**split,features=FEATURES,queue=json.loads(json.dumps(queue)),fee=FEE,slippage=SLIPPAGE,
         exposure=EXPOSURE,target=TARGET,min_total=MIN_TOTAL,min_window=MIN_WINDOW,min_pf=MIN_PF,max_dd=MAX_DD,
         seed=SEED,script_sha=sha(Path(__file__)))
@@ -292,7 +304,13 @@ def self_test():
     ts=np.array([0,1,2,3]); e=np.array([2,3,4,5]); r=np.array([.1,-.2,-.1,.3])
     a=simulate(ts,e,r,np.ones(4),.5)
     assert a['trades']==2 and a['wins']==1 and abs(a['net']-((1+.1*EXPOSURE)*(1-.1*EXPOSURE)-1))<1e-9
-    print('SELF_TEST_OK')
+    end=pd.Period('2026-11',freq='M').end_time.normalize().tz_localize('UTC')+pd.Timedelta(days=1)
+    idx=pd.date_range(pd.Timestamp('2024-01-01',tz='UTC'),end,freq='15min',inclusive='left')
+    assert len(idx)==102240 and str(idx.tz)=='UTC'
+    stamps=pd.DatetimeIndex(idx[:3]).as_unit('ns').asi8
+    assert stamps[1]-stamps[0]==900_000_000_000
+    assert pd.DatetimeIndex(idx[:3]+pd.Timedelta(minutes=75)).as_unit('ns').asi8[0]-stamps[0]==4_500_000_000_000
+    print('SELF_TEST_OK | UTC e unidades de tempo verificadas')
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('--root',type=Path); p.add_argument('--worker',choices=['local','colab'],default='local')
@@ -303,13 +321,16 @@ def main():
     if args.root is None: p.error('--root obrigatório')
     while True:
         # Use the previous completed month with a 7-day publication buffer.
-        month=str((pd.Timestamp.now(tz='UTC')-pd.Timedelta(days=7)).to_period('M')-1) if args.watch else args.month
+        month=str((pd.Timestamp.now(tz='UTC')-pd.Timedelta(days=7)).tz_localize(None).to_period('M')-1) if args.watch else args.month
         try:
             s=run(args.root,args.worker,month,args.gpu)
             if s['status']=='META_DESENVOLVIMENTO': break
         except Exception:
             traceback.print_exc()
             if not args.watch: raise
+            print('Falha registrada; nova tentativa em 60 segundos.',flush=True)
+            time.sleep(60)
+            continue
         if not args.watch: break
         print('Aguardando dados novos; próxima verificação em 1 hora.',flush=True)
         time.sleep(3600)
