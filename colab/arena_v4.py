@@ -1,6 +1,6 @@
 """AlphaBot V4 research supervisor. No broker, orders, keys or production brain writes."""
 from pathlib import Path
-import argparse, hashlib, json, zipfile, datetime as dt, time, os, traceback
+import argparse, hashlib, json, zipfile, datetime as dt, time, os, traceback, uuid
 import numpy as np
 import pandas as pd
 import requests, joblib
@@ -44,12 +44,12 @@ def fetch_month(symbol, month):
     checksum_path=CACHE/(name+'.CHECKSUM')
     if not checksum_path.exists():
         r=session.get(url+'.CHECKSUM',timeout=60); r.raise_for_status()
-        checksum_path.write_text(r.text)
+        tmp=checksum_path.with_name(checksum_path.name+'.'+uuid.uuid4().hex+'.tmp'); tmp.write_text(r.text); tmp.replace(checksum_path)
     expected=checksum_path.read_text().split()[0].lower()
     if not path.exists() or sha(path)!=expected:
         r=session.get(url,timeout=90); r.raise_for_status()
         assert hashlib.sha256(r.content).hexdigest()==expected, name
-        tmp=path.with_suffix('.tmp'); tmp.write_bytes(r.content); tmp.replace(path)
+        tmp=path.with_name(path.name+'.'+uuid.uuid4().hex+'.tmp'); tmp.write_bytes(r.content); tmp.replace(path)
     assert sha(path)==expected, name
     with zipfile.ZipFile(path) as z:
         csvs=[n for n in z.namelist() if n.endswith('.csv')]
@@ -219,7 +219,7 @@ def run(root,worker='local',last_month='2026-11',gpu=False,callback=None):
         history=[],best=None,mode='RESEARCH_ONLY',target=TARGET)
     if (out/'status.json').exists():
         state=json.loads((out/'status.json').read_text(encoding='utf8'))
-        if state['status'] in ('META_DESENVOLVIMENTO','FILA_CONCLUIDA'):
+        if state['status'] in ('META_DESENVOLVIMENTO','FILA_CONCLUIDA','FILA_SEM_MODELOS'):
             publish(state,state['status'],'Resultado preservado; aguarda novos dados ou validação independente.')
             return state
     publish(state,'CARREGANDO_DADOS')
@@ -274,7 +274,7 @@ def run(root,worker='local',last_month='2026-11',gpu=False,callback=None):
         if state.get('best') and state['best']['gate']:
             publish(state,'META_DESENVOLVIMENTO','Congelar; validar em mercado posterior, sem dinheiro real.')
             return state
-    publish(state,'FILA_CONCLUIDA','Sem meta comprovada; aguarda novos dados. Não repetir a mesma busca.')
+    publish(state,'FILA_CONCLUIDA' if state.get('best') else 'FILA_SEM_MODELOS','Sem meta comprovada; aguarda novos dados. Não repetir a mesma busca.')
     return state
 
 def self_test():
