@@ -1,0 +1,1149 @@
+<!doctype html><html lang="pt-BR"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src wss://ws-api.testnet.binance.vision; form-action 'none'; base-uri 'none'">
+<title>AlphaBot · Binance Spot Testnet</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#091222;color:#eff5ff;font:15px system-ui;font-variant-numeric:tabular-nums}
+main{max-width:620px;margin:auto;padding:24px 16px 48px}
+header,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{font-size:21px;font-weight:750;letter-spacing:-.8px}header span{color:#55e4cb}
+button{border:1px solid #36516d;background:#152942;color:#fff;padding:12px 15px;border-radius:14px;font:inherit;font-size:14px}
+section{background:#111f34;border:1px solid #233650;padding:18px;border-radius:20px;margin-top:14px}
+.hero{background:linear-gradient(135deg,#16354a,#101e36);border-color:#285069}
+h1{font-size:31px;letter-spacing:-1px;margin:5px 0 16px;overflow-wrap:anywhere}h2{font-size:17px;margin:0 0 14px}
+small,p{color:#aebfd6;font-size:13px;line-height:1.55}p{margin:8px 0 0;overflow-wrap:anywhere}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.grid b{display:block;font-size:21px;margin:3px 0}
+.row{padding:11px 0;border-top:1px solid #273951}.row b{text-align:right}.good{color:#5ee8c1}.warn{color:#ffc578}.loss{color:#ff8b9e}
+canvas[hidden]{display:none}canvas{display:block;width:100%;height:104px;margin-bottom:15px}footer{margin:18px 0;text-align:center}
+
+input,select,button{width:100%;font:inherit;padding:14px;border-radius:12px;margin:6px 0;background:#091222;border:1px solid #3e526c;color:white}
+button{background:#284059;font-weight:650}button:disabled{opacity:.55}
+#auto,#submit{background:#55e4cb;color:#092135}a{color:#66e7d6}label{display:block;margin-top:14px}
+#status{color:#ffce85}h1{font-size:26px}h2{margin-top:12px}
+</style>
+<main><header><div>Alpha<span>Bot</span> · Spot</div><small>TESTNET</small></header>
+<section class="hero"><h1>Binance Spot Testnet</h1>
+<p id="status" role="status">Desconectado · somente saldo de teste</p>
+<noscript>Abra esta página no Chrome com JavaScript ativado.</noscript>
+<form id="connect" autocomplete="off">
+<label>Chave de API da Testnet<input id="key" type="password" required autocomplete="off"></label>
+<label>Segredo HMAC da Testnet<input id="secret" type="password" required autocomplete="off"></label>
+<button id="submit">Conectar e verificar saldo</button>
+<p>Use somente chaves HMAC da <a href="https://testnet.binance.vision/" target="_blank" rel="noopener noreferrer">Binance Spot Testnet</a>. As chaves ficam na memória da sessão. O histórico fica neste navegador.</p>
+</form></section>
+<div id="controls" hidden>
+<section><small>Saldo disponível na Testnet</small><h1 id="balance">—</h1>
+<select id="symbol" aria-label="Par"><option>BTCUSDT</option><option>ETHUSDT</option><option>SOLUSDT</option></select>
+<p id="price"></p><p id="signal"></p>
+<p>Uma posição por vez · 20 USDT fictícios por compra · saída a −0,9% ou +1,55% · bloqueio de novas entradas após perda líquida diária de 2 USDT neste app (UTC).</p>
+<p>O robô verifica o preço a cada 10 segundos e analisa velas de 15 minutos. Sair da tela pausa o automático, inclusive as saídas. A posição pode permanecer aberta.</p>
+<button id="auto">Ativar automático</button>
+<button id="disconnect">Desconectar</button></section>
+<section><h2>Posição e ordens</h2><p id="position"></p><p id="last"></p>
+<button id="sell" disabled>Encerrar posição na Testnet</button></section>
+<section><h2>Aprendizado confirmado</h2>
+<div class="grid"><div><small>Fechamentos</small><b id="examples">—</b></div><div><small>Estados estudados</small><b id="states">—</b></div>
+<div><small>Taxa de acerto</small><b id="wins">—</b></div><div><small>Resultado líquido</small><b id="net">—</b></div></div>
+<p>Somente ciclos confirmados neste navegador. O candidato aprende em separado da estratégia ativa.</p><div id="trades"></div></section></div>
+</main><script>(function() {
+	// spotCore.js
+	const terminal = /* @__PURE__ */ new Set([
+		"FILLED",
+		"CANCELED",
+		"EXPIRED",
+		"EXPIRED_IN_MATCH",
+		"REJECTED"
+	]);
+	function createSpotLedger(saved, persist, request) {
+		let state = saved ?? {
+			journal: [],
+			closed: [],
+			candidate: {},
+			position: null,
+			pending: null,
+			residuals: []
+		};
+		let busy = false;
+		function commit(next) {
+			persist(next);
+			state = next;
+		}
+		async function settle(order) {
+			const next = structuredClone(state);
+			const intent = next.pending;
+			const { symbol, side, newClientOrderId } = intent.params;
+			if (order.clientOrderId !== newClientOrderId || order.symbol !== symbol || order.side !== side || !Number.isSafeInteger(order.orderId)) throw Error("Identidade da ordem divergente");
+			if (intent.orderId != null && intent.orderId !== order.orderId) throw Error("Possível reset Testnet");
+			intent.orderId = order.orderId;
+			intent.status = order.status;
+			commit(structuredClone(next));
+			const fills = /* @__PURE__ */ new Map();
+			if (Number(order.executedQty) > 0) {
+				const rows = await request("GET", "/api/v3/myTrades", {
+					symbol,
+					orderId: order.orderId,
+					limit: 1e3
+				});
+				for (const f of rows) {
+					if (f.symbol !== symbol || f.orderId !== order.orderId || f.isBuyer !== (side === "BUY") || !Number.isSafeInteger(f.id) || !Number.isFinite(f.time) || !(+f.qty > 0 && +f.price > 0 && +f.quoteQty > 0) || !Number.isFinite(+f.commission) || +f.commission < 0) throw Error("Fill inválido");
+					const previous = fills.get(f.id);
+					if (previous && (previous.qty !== f.qty || previous.quoteQty !== f.quoteQty || previous.commission !== f.commission || previous.commissionAsset !== f.commissionAsset)) throw Error("Fill duplicado divergente");
+					fills.set(f.id, {
+						...f,
+						utc: new Date(f.time).toISOString()
+					});
+				}
+			}
+			for (const previous of intent.fills || []) {
+				const current = fills.get(previous.id);
+				if (!current || current.qty !== previous.qty || current.quoteQty !== previous.quoteQty || current.commission !== previous.commission || current.commissionAsset !== previous.commissionAsset) throw Error("Histórico de fills divergente");
+			}
+			intent.fills = [...fills.values()];
+			commit(structuredClone(next));
+			let qty = 0, quote = 0, baseFee = 0, quoteFee = 0;
+			for (const f of fills.values()) {
+				qty += +f.qty;
+				quote += +f.quoteQty;
+				if (f.commissionAsset === "USDT") quoteFee += +f.commission;
+				else if (f.commissionAsset === symbol.slice(0, -4)) baseFee += +f.commission;
+				else if (+f.commission) throw Error("Comissão externa aguarda conversão verificada");
+			}
+			if (!terminal.has(order.status) || !(Math.abs(qty - Number(order.executedQty)) < 1e-10) || !(Math.abs(quote - Number(order.cummulativeQuoteQty)) < 1e-7)) throw Error("Aguardando fills completos");
+			next.pending = null;
+			next.journal.push(intent);
+			let trade = null;
+			if (qty && side === "BUY") next.position = {
+				...intent.context,
+				symbol,
+				side: "LONG",
+				brokerOrderId: order.orderId,
+				decisionId: newClientOrderId,
+				entryPrice: quote / qty,
+				brokerQty: qty - baseFee,
+				initialQty: qty - baseFee,
+				notional: quote + quoteFee,
+				proceeds: 0
+			};
+			else if (qty) {
+				const pos = next.position;
+				pos.brokerQty -= qty + baseFee;
+				if (pos.brokerQty < -1e-10) throw Error("Saída excede a posição");
+				pos.proceeds += quote - quoteFee;
+				pos.partialTaken = true;
+				const step = Number(intent.context.stepSize || 0);
+				if (pos.brokerQty < 1e-10 || pos.brokerQty < step && pos.initialQty) {
+					if (pos.brokerQty >= 1e-10) {
+						const cost = pos.notional * pos.brokerQty / pos.initialQty;
+						next.residuals ??= [];
+						next.residuals.push({
+							symbol,
+							decisionId: pos.decisionId,
+							qty: pos.brokerQty,
+							cost
+						});
+						pos.notional -= cost;
+					}
+					const timeRaw = Math.max(...intent.fills.map((f) => f.time));
+					const pnlUsd = pos.proceeds - pos.notional;
+					trade = {
+						...pos,
+						orderId: order.orderId,
+						side,
+						quote: pos.proceeds,
+						avgPrice: quote / qty,
+						timeRaw,
+						time: new Date(timeRaw).toISOString(),
+						pnlUsd,
+						pnlPct: 100 * pnlUsd / pos.notional,
+						outcome: pnlUsd > 0 ? "SUCESSO" : pnlUsd < 0 ? "PERDEU" : "NEUTRO",
+						isClosedPair: true
+					};
+					trade.hypothesis = pnlUsd < 0 ? "Comparar este sinal com e sem filtro de tendência em dados futuros" : "Verificar repetição do resultado após custos em dados futuros";
+					next.closed.push(trade);
+					const key = JSON.stringify([symbol, pos.entryStateKey]);
+					const stats = next.candidate[key] ??= {
+						count: 0,
+						wins: 0,
+						losses: 0,
+						meanReturn: 0
+					};
+					stats.count++;
+					stats.wins += Number(pnlUsd > 0);
+					stats.losses += Number(pnlUsd < 0);
+					stats.meanReturn += (trade.pnlPct - stats.meanReturn) / stats.count;
+					next.position = null;
+				}
+			}
+			commit(next);
+			return {
+				ok: qty > 0,
+				status: order.status,
+				orderId: order.orderId,
+				position: next.position,
+				trade,
+				executedQty: qty,
+				avgPrice: qty ? quote / qty : 0,
+				error: qty ? void 0 : "Ordem sem execução"
+			};
+		}
+		async function run(params, context = {}, origin = "AlphaBot") {
+			if (busy) throw Error("Reconciliação em andamento");
+			busy = true;
+			try {
+				if (!params) {
+					if (!state.pending) return;
+					const { symbol, newClientOrderId } = state.pending.params;
+					return await settle(await request("GET", "/api/v3/order", {
+						symbol,
+						origClientOrderId: newClientOrderId
+					}));
+				}
+				if (state.pending) throw Error("Resolva a ordem pendente antes de operar");
+				const pos = state.position;
+				if (!/^[A-Z0-9]+USDT$/.test(params.symbol) || params.type !== "MARKET" || (params.side === "BUY" ? pos || !(+params.quoteOrderQty > 0) : params.side !== "SELL" || !pos || pos.symbol !== params.symbol || context.decisionId !== pos.decisionId || !(+params.quantity > 0 && +params.quantity <= pos.brokerQty + 1e-10))) throw Error("Operação Spot incompatível com a posição confirmada");
+				if (params.side === "SELL") {
+					const entry = await request("GET", "/api/v3/order", {
+						symbol: pos.symbol,
+						origClientOrderId: pos.decisionId
+					});
+					if (entry.orderId !== pos.brokerOrderId || entry.clientOrderId !== pos.decisionId || entry.symbol !== pos.symbol || entry.side !== "BUY") throw Error("Entrada ausente ou reset Testnet");
+				}
+				const pending = {
+					params: {
+						...params,
+						newClientOrderId: crypto.randomUUID()
+					},
+					context,
+					origin,
+					utc: (/* @__PURE__ */ new Date()).toISOString()
+				};
+				commit({
+					...state,
+					pending
+				});
+				let order;
+				try {
+					order = await request("POST", "/api/v3/order", pending.params);
+				} catch (err) {
+					if (err.rejected) commit({
+						...state,
+						pending: null,
+						journal: [...state.journal, {
+							...pending,
+							status: "REJECTED"
+						}]
+					});
+					throw err;
+				}
+				return await settle(order);
+			} finally {
+				busy = false;
+			}
+		}
+		return {
+			run,
+			snapshot: () => structuredClone(state)
+		};
+	}
+	// testnetSocket.js
+	const encoder = new TextEncoder();
+	const hex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+	async function openTestnet(apiKey, secret, disconnected) {
+		const key = await crypto.subtle.importKey("raw", encoder.encode(secret), {
+			name: "HMAC",
+			hash: "SHA-256"
+		}, false, ["sign"]);
+		secret = "";
+		const socket = new WebSocket("wss://ws-api.testnet.binance.vision/ws-api/v3");
+		const pending = /* @__PURE__ */ new Map();
+		let offset = 0;
+		await new Promise((resolve, reject) => {
+			const timer = setTimeout(() => {
+				socket.close();
+				reject(Error("Tempo esgotado ao conectar à Testnet"));
+			}, 12e3);
+			socket.onopen = () => {
+				clearTimeout(timer);
+				resolve();
+			};
+			socket.onerror = () => {
+				clearTimeout(timer);
+				reject(Error("WebSocket da Testnet indisponível"));
+			};
+		});
+		socket.onclose = () => {
+			for (const item of pending.values()) item.reject(Error("Conexão interrompida"));
+			pending.clear();
+			disconnected();
+		};
+		socket.onmessage = (event) => {
+			const message = JSON.parse(event.data);
+			const item = pending.get(message.id);
+			if (!item) return;
+			if (message.status === 200) item.resolve(message.result);
+			else {
+				const code = message.error?.code;
+				const error = Error("Binance Testnet · " + code + " · " + (message.error?.msg || "Solicitação recusada"));
+				error.rejected = [
+					-2010,
+					-1013,
+					-1021,
+					-1022,
+					-2015,
+					-1100,
+					-1111,
+					-1102
+				].includes(code);
+				item.reject(error);
+			}
+		};
+		async function call(method, args = {}, signed = false, allowed = () => true) {
+			const id = crypto.randomUUID();
+			const params = { ...args };
+			if (signed) {
+				Object.assign(params, {
+					apiKey,
+					timestamp: Date.now() + offset,
+					recvWindow: 1e4
+				});
+				const payload = Object.keys(params).sort().map((name) => name + "=" + params[name]).join("&");
+				params.signature = hex(await crypto.subtle.sign("HMAC", key, encoder.encode(payload)));
+			}
+			if (!allowed()) throw Object.assign(Error("Envio cancelado"), { rejected: true });
+			if (socket.readyState !== 1) throw Error("Reconecte a Testnet");
+			let timer;
+			try {
+				return await new Promise((resolve, reject) => {
+					pending.set(id, {
+						resolve,
+						reject
+					});
+					timer = setTimeout(() => reject(Error("Sem resposta da Testnet")), 12e3);
+					socket.send(JSON.stringify({
+						id,
+						method,
+						params
+					}));
+				});
+			} finally {
+				clearTimeout(timer);
+				pending.delete(id);
+			}
+		}
+		try {
+			const before = Date.now();
+			const { serverTime } = await call("time");
+			offset = Math.round(serverTime - (before + Date.now()) / 2);
+			const account = await call("account.status", {}, true);
+			if (!account.canTrade || !account.uid) throw Error("Conta sem permissão de negociação Spot");
+			return {
+				call,
+				identity: hex(await crypto.subtle.digest("SHA-256", encoder.encode("testnet:" + account.uid))),
+				close: () => socket.close(),
+				now: () => Date.now() + offset
+			};
+		} catch (error) {
+			socket.close();
+			throw error;
+		}
+	}
+	// src/engine/neuralNet.js
+	/**
+	* Pure-JS Multi-Layer Perceptron (MLP: 8 -> 12 -> 3) with Backpropagation & Experience Replay.
+	* Outputs Q-value estimates for [BUY, SELL, HOLD].
+	*/
+	const INPUT_SIZE = 8;
+	const HIDDEN_SIZE = 12;
+	const OUTPUT_SIZE = 3;
+	function randWeight(scale) {
+		return Number(((Math.random() * 2 - 1) * scale).toFixed(5));
+	}
+	function createNeuralNet() {
+		const scale1 = Math.sqrt(.1);
+		const scale2 = Math.sqrt(2 / 15);
+		return {
+			w1: Array.from({ length: HIDDEN_SIZE }, () => Array.from({ length: INPUT_SIZE }, () => randWeight(scale1))),
+			b1: Array.from({ length: HIDDEN_SIZE }, () => 0),
+			w2: Array.from({ length: OUTPUT_SIZE }, () => Array.from({ length: HIDDEN_SIZE }, () => randWeight(scale2))),
+			b2: Array.from({ length: OUTPUT_SIZE }, () => 0),
+			replayBuffer: [],
+			trainSteps: 0,
+			lastLoss: 0
+		};
+	}
+	function forwardMLP(net, input) {
+		const safeInput = input && input.length === INPUT_SIZE ? input : new Array(INPUT_SIZE).fill(0);
+		const hidden = new Array(HIDDEN_SIZE);
+		for (let h = 0; h < HIDDEN_SIZE; h++) {
+			let sum = net.b1[h];
+			const row = net.w1[h];
+			for (let i = 0; i < INPUT_SIZE; i++) sum += row[i] * safeInput[i];
+			hidden[h] = Math.tanh(sum);
+		}
+		const output = new Array(OUTPUT_SIZE);
+		for (let o = 0; o < OUTPUT_SIZE; o++) {
+			let sum = net.b2[o];
+			const row = net.w2[o];
+			for (let h = 0; h < HIDDEN_SIZE; h++) sum += row[h] * hidden[h];
+			output[o] = sum;
+		}
+		return {
+			hidden,
+			output
+		};
+	}
+	// src/engine/rlAgent.js
+	/**
+	* IA v2.0 Hybrid Engine:
+	* - MLP Neural Network (8 -> 12 -> 3) with Backpropagation & Experience Replay
+	* - Q-Table tabular memory
+	* - Adaptive Indicator Weights (EMA, RSI, MACD, Bollinger, Volume, Macro 15m, Order Book)
+	* - Market Regime Filter (ADX) & Anti-Tilt Loss Streak Protection
+	*/
+	const DEFAULT_WEIGHTS = {
+		ema: .22,
+		rsi: .16,
+		macd: .18,
+		bollinger: .1,
+		volume: .06,
+		macro: .16,
+		orderbook: .12
+	};
+	function createInitialBrain() {
+		return {
+			version: 3,
+			qTable: {},
+			weights: { ...DEFAULT_WEIGHTS },
+			neuralNet: createNeuralNet(),
+			epsilon: .22,
+			learningRate: .18,
+			discountFactor: .88,
+			totalTrades: 0,
+			wins: 0,
+			losses: 0,
+			lossStreak: 0,
+			bestWinStreak: 0,
+			currentWinStreak: 0,
+			totalNetPnlPct: 0,
+			generation: 1,
+			lessonsLearned: []
+		};
+	}
+	/**
+	* Ensemble decision combining MLP Neural Net + Q-Table + Weighted Signals + Regime Filter + Anti-Tilt.
+	*/
+	function decideAction(brain, features, openPosition = null, options = {}) {
+		const { allowExploration = true, regimeFilter = true, dna = null } = options;
+		const g = {
+			minAtrPct: dna?.minAtrPct ?? .0042,
+			maxAtrRatio: dna?.maxAtrRatio ?? 1.85,
+			maxEmaCrosses40: dna?.maxEmaCrosses40 ?? 2,
+			rsiLongMin: dna?.rsiLongMin ?? 50,
+			rsiLongMax: dna?.rsiLongMax ?? 68,
+			rsiShortMin: dna?.rsiShortMin ?? 32,
+			rsiShortMax: dna?.rsiShortMax ?? 52,
+			macroMin: dna?.macroMin ?? .04,
+			volBreakoutMult: dna?.volBreakoutMult ?? 1.4,
+			enableTrend: dna?.enableTrend ?? true,
+			enableVwap: dna?.enableVwap ?? true,
+			enableBreakout: dna?.enableBreakout ?? true
+		};
+		if (!features) return {
+			action: "HOLD",
+			confidence: 0,
+			sizeMultiplier: 1,
+			reason: "Aguardando velas suficientes...",
+			stateKey: "INIT",
+			weightedScore: 0,
+			mlpScores: {
+				BUY: 0,
+				SELL: 0,
+				HOLD: 0
+			}
+		};
+		const { signals, stateKey, featureVector, regime, adx } = features;
+		const w = brain.weights;
+		const weightedScore = (signals.ema || 0) * w.ema + (signals.rsi || 0) * w.rsi + (signals.macd || 0) * w.macd + (signals.bollinger || 0) * w.bollinger + (signals.volume || 0) * w.volume + (signals.macro || 0) * w.macro + (signals.orderbook || 0) * w.orderbook;
+		const qEntry = brain.qTable[stateKey] || {
+			BUY: 0,
+			SELL: 0,
+			HOLD: 0
+		};
+		const mlpOut = brain.neuralNet ? forwardMLP(brain.neuralNet, featureVector).output : [
+			0,
+			0,
+			0
+		];
+		const mlpScores = {
+			BUY: mlpOut[0],
+			SELL: mlpOut[1],
+			HOLD: mlpOut[2]
+		};
+		mlpScores.BUY * .45 + qEntry.BUY * .35 + Math.max(0, weightedScore) * 1.4;
+		mlpScores.SELL * .45 + qEntry.SELL * .35 + Math.max(0, -weightedScore) * 1.4;
+		mlpScores.HOLD * .45 + qEntry.HOLD * .35 + (1 - Math.abs(weightedScore)) * .32;
+		const antiTiltActive = (brain.lossStreak || 0) >= 3;
+		let action = "HOLD";
+		let setupName = "";
+		let isExploration = false;
+		let blockedByRegime = false;
+		let blockedByAI = false;
+		let precisionBlockReason = "";
+		if (openPosition) action = "HOLD";
+		else if (regimeFilter && (features.atrPct || 0) < g.minAtrPct) {
+			blockedByRegime = true;
+			precisionBlockReason = `Filtro Regime ATR (${((features.atrPct || 0) * 100).toFixed(2)}% < ${(g.minAtrPct * 100).toFixed(2)}%): volatilidade comprimida.`;
+			action = "HOLD";
+		} else if (regimeFilter && (features.emaCrosses40 ?? 0) > g.maxEmaCrosses40) {
+			blockedByRegime = true;
+			precisionBlockReason = `Filtro Anti-Serrote (${features.emaCrosses40} cruzamentos EMA/40v > ${g.maxEmaCrosses40}): mercado lateral em chop.`;
+			action = "HOLD";
+		} else {
+			const trendAlignedLong = features.ema9 > features.ema21 && features.ema21 > features.ema50 && features.macroTrend >= g.macroMin;
+			const trendAlignedShort = features.ema9 < features.ema21 && features.ema21 < features.ema50 && features.macroTrend <= -g.macroMin * .5;
+			const pureTrendLong = g.enableTrend && trendAlignedLong && features.isBullCandle && features.rsi >= g.rsiLongMin && features.rsi <= g.rsiLongMax;
+			const pureTrendShort = g.enableTrend && trendAlignedShort && features.isBearCandle && features.rsi <= g.rsiShortMax && features.rsi >= g.rsiShortMin;
+			const vwapLong = g.enableVwap && features.macroTrend >= g.macroMin && features.low <= features.vwap && features.price > features.vwap && features.isBullCandle && features.macdHistogram > 0;
+			const vwapShort = g.enableVwap && features.macroTrend <= -g.macroMin * .5 && features.high >= features.vwap && features.price < features.vwap && features.isBearCandle && features.macdHistogram < 0;
+			const breakoutLong = g.enableBreakout && trendAlignedLong && features.percentB > .85 && features.volRatio > g.volBreakoutMult;
+			const breakoutShort = g.enableBreakout && trendAlignedShort && features.percentB < .15 && features.volRatio > g.volBreakoutMult;
+			let candidate = "HOLD";
+			if (vwapLong) {
+				candidate = "BUY";
+				setupName = "VWAP+Macro";
+			} else if (vwapShort) {
+				candidate = "SELL";
+				setupName = "VWAP+Macro";
+			} else if (pureTrendLong) {
+				candidate = "BUY";
+				setupName = "Tendência EMA";
+			} else if (pureTrendShort) {
+				candidate = "SELL";
+				setupName = "Tendência EMA";
+			} else if (breakoutLong) {
+				candidate = "BUY";
+				setupName = "Rompimento Vol";
+			} else if (breakoutShort) {
+				candidate = "SELL";
+				setupName = "Rompimento Vol";
+			}
+			if (candidate === "BUY") {
+				if ((features.trend4h || 0) < 0) {
+					precisionBlockReason = "Filtro Macro 4h: tendência macro 4h em baixa — compra contra-tendência bloqueada.";
+					candidate = "HOLD";
+				} else if ((features.upperWickRatio || 0) > .45) {
+					precisionBlockReason = "Filtro Pavio: rejeição vendedora no topo da vela (>45%).";
+					candidate = "HOLD";
+				} else if ((features.distToResistancePct ?? 1) >= 0 && (features.distToResistancePct ?? 1) < .002 && features.volRatio < 1.5) {
+					precisionBlockReason = "Filtro Resistência: preço colado no topo recente sem volume de rompimento.";
+					candidate = "HOLD";
+				} else if ((features.btcMomentum || 0) < -.0025) {
+					precisionBlockReason = `Filtro Líder BTC: Bitcoin em queda (${(features.btcMomentum * 100).toFixed(2)}%) — compra bloqueada.`;
+					candidate = "HOLD";
+				}
+			} else if (candidate === "SELL") {
+				if ((features.trend4h || 0) > 0) {
+					precisionBlockReason = "Filtro Macro 4h: tendência macro 4h em alta — venda contra-tendência bloqueada.";
+					candidate = "HOLD";
+				} else if ((features.lowerWickRatio || 0) > .45) {
+					precisionBlockReason = "Filtro Pavio: rejeição compradora no fundo da vela (>45%).";
+					candidate = "HOLD";
+				} else if ((features.distToSupportPct ?? 1) >= 0 && (features.distToSupportPct ?? 1) < .002 && features.volRatio < 1.5) {
+					precisionBlockReason = "Filtro Suporte: preço colado no fundo recente sem volume de rompimento.";
+					candidate = "HOLD";
+				} else if ((features.btcMomentum || 0) > .0025) {
+					precisionBlockReason = `Filtro Líder BTC: Bitcoin em alta (${(features.btcMomentum * 100).toFixed(2)}%) — venda bloqueada.`;
+					candidate = "HOLD";
+				}
+			}
+			if (candidate === "HOLD") {
+				if (!precisionBlockReason && regimeFilter && regime === "SIDEWAYS") blockedByRegime = true;
+				action = "HOLD";
+			} else if (dna) action = candidate;
+			else {
+				const qVal = candidate === "BUY" ? qEntry.BUY : qEntry.SELL;
+				const aiScore = candidate === "BUY" ? mlpScores.BUY * .5 + qEntry.BUY * .5 : mlpScores.SELL * .5 + qEntry.SELL * .5;
+				if ((qVal < -.1 || aiScore < (antiTiltActive ? 0 : -.1)) && !(allowExploration && Math.random() < brain.epsilon * .25)) {
+					action = "HOLD";
+					blockedByAI = true;
+				} else action = candidate;
+			}
+		}
+		const dirBonus = action === "BUY" ? (features.macroTrend > .15 ? 8 : 0) + (features.orderBookImbalance > .1 ? 6 : 0) + (qEntry.BUY > .2 ? 8 : 0) + (mlpScores.BUY > .2 ? 6 : 0) : action === "SELL" ? (features.macroTrend < -.15 ? 8 : 0) + (features.orderBookImbalance < -.1 ? 6 : 0) + (qEntry.SELL > .2 ? 8 : 0) + (mlpScores.SELL > .2 ? 6 : 0) : 0;
+		const rawConf = action !== "HOLD" ? Math.min(96, Math.max(60, Math.round(62 + Math.abs(weightedScore) * 24 + dirBonus))) : Math.min(58, Math.max(15, Math.round(Math.abs(weightedScore) * 55)));
+		let sizeMultiplier = 1;
+		let convictionTier = "NORMAL";
+		if (action !== "HOLD") {
+			if (rawConf >= 87 && !antiTiltActive) {
+				sizeMultiplier = 2;
+				convictionTier = "SNIPER 2.0x";
+			} else if (rawConf >= 76 && !antiTiltActive) {
+				sizeMultiplier = 1.5;
+				convictionTier = "ALTA 1.5x";
+			} else {
+				sizeMultiplier = 1;
+				convictionTier = "NORMAL 1.0x";
+			}
+		}
+		if (antiTiltActive) {
+			sizeMultiplier = Math.min(sizeMultiplier, .5);
+			convictionTier = "DEFENSIVA 0.5x";
+		}
+		const forecastDir = weightedScore > .08 ? "ALTA" : weightedScore < -.08 ? "BAIXA" : "LATERAL";
+		const expectedMovePct = Number((Math.max(.003, features.atrPct || .003) * 1.8 * 100).toFixed(2));
+		const forecast = {
+			direction: forecastDir,
+			expectedMovePct,
+			probability: rawConf,
+			convictionTier
+		};
+		const stateLabel = stateKey.replace(/_/g, " · ");
+		const reason = openPosition ? `Posição ${openPosition.side}${openPosition.symbol ? ` em ${openPosition.symbol}` : ""} protegida por Realização Parcial 50% + ATR TP + Break-Even.` : precisionBlockReason ? `🛡️ ${precisionBlockReason}` : blockedByAI ? `Veto Neural IA v3.2: bloqueou ${setupName} no estado [${stateLabel}] por histórico negativo.` : blockedByRegime ? `Filtro Regime (ATR ${((features.atrPct || 0) * 100).toFixed(2)}% | Serrote ${features.emaCrosses40 ?? 0} cruz./40v): aguardando tendência limpa.` : action === "BUY" ? `[${convictionTier}] Setup ${setupName} COMPRA (Prob ${rawConf}% | Alvo +${expectedMovePct}% | ADX=${adx.toFixed(0)})` : action === "SELL" ? `[${convictionTier}] Setup ${setupName} VENDA (Prob ${rawConf}% | Alvo -${expectedMovePct}% | ADX=${adx.toFixed(0)})` : `Previsão: ${forecastDir} (~${expectedMovePct}%) | Escaneando setups institucionais [${stateLabel}]`;
+		return {
+			action,
+			confidence: rawConf,
+			sizeMultiplier,
+			convictionTier,
+			forecast,
+			antiTiltActive,
+			weightedScore,
+			stateKey,
+			qValues: qEntry,
+			mlpScores,
+			isExploration,
+			blockedByRegime,
+			reason
+		};
+	}
+	// src/engine/indicators.js
+	/**
+	* Technical indicators, Market Regime (ADX/ATR), and continuous feature vector for IA v2.0.
+	*/
+	function calcEMASeries(values, period) {
+		if (!values || values.length === 0) return [];
+		const k = 2 / (period + 1);
+		const ema = [values[0]];
+		for (let i = 1; i < values.length; i++) ema.push(values[i] * k + ema[i - 1] * (1 - k));
+		return ema;
+	}
+	function calcRSI(closes, period = 14) {
+		if (!closes || closes.length < period + 1) return 50;
+		let gains = 0;
+		let losses = 0;
+		const start = closes.length - period;
+		for (let i = start; i < closes.length; i++) {
+			const diff = closes[i] - closes[i - 1];
+			if (diff >= 0) gains += diff;
+			else losses += Math.abs(diff);
+		}
+		const avgGain = gains / period;
+		const avgLoss = losses / period;
+		if (avgLoss === 0) return 100;
+		return 100 - 100 / (1 + avgGain / avgLoss);
+	}
+	function calcMACD(closes) {
+		if (!closes || closes.length < 26) return {
+			macd: 0,
+			signal: 0,
+			histogram: 0
+		};
+		const ema12 = calcEMASeries(closes, 12);
+		const ema26 = calcEMASeries(closes, 26);
+		const macdLine = ema12.map((v, i) => v - ema26[i]);
+		const signalLine = calcEMASeries(macdLine, 9);
+		const lastIdx = macdLine.length - 1;
+		const macd = macdLine[lastIdx];
+		const signal = signalLine[lastIdx];
+		return {
+			macd,
+			signal,
+			histogram: macd - signal
+		};
+	}
+	function calcBollinger(closes, period = 20, mult = 2) {
+		if (!closes || closes.length < period) {
+			const last = closes[closes.length - 1] || 0;
+			return {
+				upper: last,
+				middle: last,
+				lower: last,
+				percentB: .5
+			};
+		}
+		const slice = closes.slice(-period);
+		const mean = slice.reduce((a, b) => a + b, 0) / period;
+		const variance = slice.reduce((a, b) => a + Math.pow(b - mean, 2), 0) / period;
+		const std = Math.sqrt(variance);
+		const upper = mean + mult * std;
+		const lower = mean - mult * std;
+		const last = closes[closes.length - 1];
+		return {
+			upper,
+			middle: mean,
+			lower,
+			percentB: upper === lower ? .5 : (last - lower) / (upper - lower)
+		};
+	}
+	function calcVolumeRatio(volumes, period = 20) {
+		if (!volumes || volumes.length < 3) return 1;
+		const slice = volumes.slice(-period - 2, -2);
+		if (slice.length === 0) return 1;
+		const avg = slice.reduce((a, b) => a + b, 0) / slice.length;
+		const current = Math.max(volumes[volumes.length - 1], volumes[volumes.length - 2]);
+		return avg > 0 ? current / avg : 1;
+	}
+	/**
+	* Average True Range (ATR) for volatility-aware dynamic Stop Loss & Take Profit.
+	*/
+	function calcATR(candles, period = 14) {
+		if (!candles || candles.length < period + 1) return 0;
+		let sumTR = 0;
+		const start = candles.length - period;
+		for (let i = start; i < candles.length; i++) {
+			const cur = candles[i];
+			const prevClose = candles[i - 1].close;
+			const tr = Math.max(cur.high - cur.low, Math.abs(cur.high - prevClose), Math.abs(cur.low - prevClose));
+			sumTR += tr;
+		}
+		return sumTR / period;
+	}
+	/**
+	* Average Directional Index (ADX) to distinguish Trending vs Sideways/Choppy regimes.
+	*/
+	function calcADX(candles, period = 14) {
+		if (!candles || candles.length < period + 2) return {
+			adx: 20,
+			plusDI: 20,
+			minusDI: 20
+		};
+		let trSum = 0;
+		let plusDM = 0;
+		let minusDM = 0;
+		const start = candles.length - period;
+		for (let i = start; i < candles.length; i++) {
+			const cur = candles[i];
+			const prev = candles[i - 1];
+			const upMove = cur.high - prev.high;
+			const downMove = prev.low - cur.low;
+			const tr = Math.max(cur.high - cur.low, Math.abs(cur.high - prev.close), Math.abs(cur.low - prev.close));
+			trSum += tr;
+			if (upMove > downMove && upMove > 0) plusDM += upMove;
+			if (downMove > upMove && downMove > 0) minusDM += downMove;
+		}
+		if (trSum === 0) return {
+			adx: 15,
+			plusDI: 0,
+			minusDI: 0
+		};
+		const plusDI = plusDM / trSum * 100;
+		const minusDI = minusDM / trSum * 100;
+		const diSum = plusDI + minusDI;
+		return {
+			adx: diSum > 0 ? Math.abs(plusDI - minusDI) / diSum * 100 : 0,
+			plusDI,
+			minusDI
+		};
+	}
+	/**
+	* Volume Weighted Average Price (VWAP) over recent session candles.
+	*/
+	function calcVWAP(candles, period = 60) {
+		if (!candles || candles.length === 0) return 0;
+		const slice = candles.slice(-period);
+		let pvSum = 0;
+		let volSum = 0;
+		for (const c of slice) {
+			const typical = (c.high + c.low + c.close) / 3;
+			pvSum += typical * c.volume;
+			volSum += c.volume;
+		}
+		return volSum > 0 ? pvSum / volSum : slice[slice.length - 1].close;
+	}
+	/**
+	* Extracts normalized signals [-1, 1], regime (ADX/ATR), continuous 8-feature vector, and discrete stateKey.
+	*/
+	function extractMarketFeatures(candles, extraContext = {}) {
+		if (!candles || candles.length < 26) return null;
+		const { macroTrend = 0, trend4h = 0, orderBookImbalance = 0, btcMomentum = 0 } = extraContext;
+		const closes = candles.map((c) => c.close);
+		const volumes = candles.map((c) => c.volume);
+		const lastPrice = closes[closes.length - 1];
+		const ema9Arr = calcEMASeries(closes, 9);
+		const ema21Arr = calcEMASeries(closes, 21);
+		const ema50Arr = calcEMASeries(closes, Math.min(50, closes.length));
+		const ema9 = ema9Arr[ema9Arr.length - 1];
+		const ema21 = ema21Arr[ema21Arr.length - 1];
+		const ema50 = ema50Arr[ema50Arr.length - 1];
+		const lastCandle = candles[candles.length - 1];
+		const isBullCandle = lastCandle.close > lastCandle.open;
+		const isBearCandle = lastCandle.close < lastCandle.open;
+		const candleRange = Math.max(1e-9, lastCandle.high - lastCandle.low);
+		const bodyRatio = Math.abs(lastCandle.close - lastCandle.open) / candleRange;
+		const upperWickRatio = (lastCandle.high - Math.max(lastCandle.open, lastCandle.close)) / candleRange;
+		const lowerWickRatio = (Math.min(lastCandle.open, lastCandle.close) - lastCandle.low) / candleRange;
+		const srWindow = candles.slice(Math.max(0, candles.length - 41), Math.max(1, candles.length - 1));
+		let resistance = lastCandle.high;
+		let support = lastCandle.low;
+		if (srWindow.length > 0) {
+			resistance = Math.max(...srWindow.map((c) => c.high));
+			support = Math.min(...srWindow.map((c) => c.low));
+		}
+		const distToResistancePct = lastPrice > 0 ? (resistance - lastPrice) / lastPrice : 1;
+		const distToSupportPct = lastPrice > 0 ? (lastPrice - support) / lastPrice : 1;
+		const rsi = calcRSI(closes, 14);
+		const macdObj = calcMACD(closes);
+		const bb = calcBollinger(closes, 20, 2);
+		const volRatio = calcVolumeRatio(volumes, 20);
+		const atr = calcATR(candles, 14);
+		const atrPct = lastPrice > 0 ? atr / lastPrice : 0;
+		let atrRatio = 1;
+		if (candles.length >= 30) {
+			const startIdx = Math.max(14, candles.length - 50);
+			let sumTrPct = 0;
+			let countTr = 0;
+			for (let i = startIdx; i < candles.length; i++) {
+				const c = candles[i];
+				const prevClose = candles[i - 1].close;
+				const tr = Math.max(c.high - c.low, Math.abs(c.high - prevClose), Math.abs(c.low - prevClose));
+				if (c.close > 0) {
+					sumTrPct += tr / c.close;
+					countTr++;
+				}
+			}
+			const meanAtrPct = countTr > 0 ? sumTrPct / countTr : atrPct;
+			atrRatio = meanAtrPct > 0 ? atrPct / meanAtrPct : 1;
+		}
+		const isHighVol = atrRatio > 1.85;
+		const adxObj = calcADX(candles, 14);
+		const vwap = calcVWAP(candles, 60);
+		const vwapDiffPct = vwap > 0 ? (lastPrice - vwap) / vwap : 0;
+		const vwapSignal = Math.max(-1, Math.min(1, vwapDiffPct * 200));
+		const emaDiffPct = ema21 > 0 ? (ema9 - ema21) / ema21 : 0;
+		const emaSignal = Math.max(-1, Math.min(1, emaDiffPct * 250));
+		let rsiSignal = 0;
+		if (rsi < 38) rsiSignal = Math.min(1, (38 - rsi) / 18);
+		else if (rsi > 62) rsiSignal = -Math.min(1, (rsi - 62) / 18);
+		const macdNorm = lastPrice > 0 ? macdObj.histogram / lastPrice * 1500 : 0;
+		const macdSignal = Math.max(-1, Math.min(1, macdNorm));
+		let bbSignal = 0;
+		if (bb.percentB < .25) bbSignal = Math.min(1, (.25 - bb.percentB) * 3.5);
+		else if (bb.percentB > .75) bbSignal = -Math.min(1, (bb.percentB - .75) * 3.5);
+		const trendDir = emaSignal + macdSignal >= 0 ? 1 : -1;
+		const volSignal = Math.max(0, Math.min(1, (volRatio - .8) / 1.5)) * trendDir;
+		let emaCrosses40 = 0;
+		const crossStart = Math.max(1, ema9Arr.length - 40);
+		let prevEmaSign = ema9Arr[crossStart - 1] >= ema21Arr[crossStart - 1] ? 1 : -1;
+		for (let i = crossStart; i < ema9Arr.length; i++) {
+			const curSign = ema9Arr[i] >= ema21Arr[i] ? 1 : -1;
+			if (curSign !== prevEmaSign) {
+				emaCrosses40++;
+				prevEmaSign = curSign;
+			}
+		}
+		const adxNorm = Math.max(-1, Math.min(1, (adxObj.adx - 20) / 30));
+		const regime = atrPct >= .0042 && emaCrosses40 <= 2 ? "TRENDING" : "SIDEWAYS";
+		const featureVector = [
+			Number(emaSignal.toFixed(4)),
+			Number(rsiSignal.toFixed(4)),
+			Number(macdSignal.toFixed(4)),
+			Number(bbSignal.toFixed(4)),
+			Number(volSignal.toFixed(4)),
+			Number(adxNorm.toFixed(4)),
+			Number(Math.max(-1, Math.min(1, macroTrend)).toFixed(4)),
+			Number(Math.max(-1, Math.min(1, orderBookImbalance)).toFixed(4))
+		];
+		const stateKey = `${emaDiffPct > 4e-4 ? "UP" : emaDiffPct < -4e-4 ? "DOWN" : "FLAT"}_${rsi < 35 ? "OVERSOLD" : rsi > 65 ? "OVERBOUGHT" : "NEUTRAL"}_${macdObj.histogram > 0 ? "POS" : "NEG"}_${regime === "TRENDING" ? "TREND" : "CHOP"}`;
+		return {
+			price: lastPrice,
+			open: lastCandle.open,
+			high: lastCandle.high,
+			low: lastCandle.low,
+			isBullCandle,
+			isBearCandle,
+			bodyRatio,
+			upperWickRatio,
+			lowerWickRatio,
+			resistance,
+			support,
+			distToResistancePct,
+			distToSupportPct,
+			btcMomentum,
+			ema9,
+			ema21,
+			ema50,
+			rsi,
+			macd: macdObj.macd,
+			macdSignalLine: macdObj.signal,
+			macdHistogram: macdObj.histogram,
+			bbUpper: bb.upper,
+			bbMiddle: bb.middle,
+			bbLower: bb.lower,
+			percentB: bb.percentB,
+			volRatio,
+			atr,
+			atrPct,
+			atrRatio,
+			isHighVol,
+			emaCrosses40,
+			adx: adxObj.adx,
+			vwap,
+			vwapSignal,
+			regime,
+			macroTrend,
+			trend4h,
+			orderBookImbalance,
+			featureVector,
+			stateKey,
+			signals: {
+				ema: emaSignal,
+				rsi: rsiSignal,
+				macd: macdSignal,
+				bollinger: bbSignal,
+				volume: volSignal,
+				macro: Math.max(-1, Math.min(1, macroTrend)),
+				orderbook: Math.max(-1, Math.min(1, orderBookImbalance)),
+				vwap: vwapSignal
+			}
+		};
+	}
+	// mobileTestnet.js
+	const el = (id) => document.getElementById(id);
+	const fmt = (value) => Number(value).toLocaleString("pt-BR", { maximumFractionDigits: 8 });
+	const interval = 9e5;
+	const brain = createInitialBrain();
+	let session;
+	let active = false;
+	let generation = 0;
+	let running = false;
+	let lastCandle = 0;
+	function pause() {
+		active = false;
+		generation++;
+		el("auto").textContent = "Ativar automático";
+	}
+	function disconnect() {
+		pause();
+		const previous = session;
+		session = null;
+		previous?.close();
+		for (const id of [
+			"balance",
+			"price",
+			"position",
+			"last",
+			"examples",
+			"states",
+			"net",
+			"wins",
+			"trades",
+			"signal"
+		]) el(id).textContent = "";
+		el("connect").hidden = false;
+		el("controls").hidden = true;
+		el("status").textContent = "Desconectado · reconecte para consultar ordens e saldos.";
+	}
+	function display(ledger) {
+		const { closed, position, pending, candidate, journal } = ledger.snapshot();
+		el("position").textContent = position ? position.symbol + " · " + fmt(position.brokerQty) + " a " + fmt(position.entryPrice) + " USDT" : "Sem posição do app nesta conta";
+		el("sell").disabled = !position || !!pending || running;
+		el("symbol").disabled = !!position || !!pending || running || active;
+		if (position || pending) el("symbol").value = position?.symbol ?? pending.params.symbol;
+		el("last").textContent = pending ? "Aguardando confirmação · " + pending.params.newClientOrderId : journal.length ? journal.at(-1).status + " · " + (journal.at(-1).orderId ?? "Sem execução") : "Nenhuma ordem enviada neste navegador";
+		el("examples").textContent = closed.length;
+		el("states").textContent = Object.keys(candidate).length;
+		el("net").textContent = fmt(closed.reduce((sum, t) => sum + t.pnlUsd, 0)) + " USDT";
+		el("wins").textContent = closed.length ? fmt(closed.filter((t) => t.pnlUsd > 0).length * 100 / closed.length) + "%" : "—";
+		el("trades").replaceChildren();
+		for (const trade of closed.slice(-10).reverse()) {
+			const line = document.createElement("p");
+			line.textContent = new Date(trade.timeRaw).toLocaleString("pt-BR") + " · " + trade.symbol + " · " + fmt(trade.pnlUsd) + " USDT";
+			el("trades").append(line);
+		}
+	}
+	async function signal(call, symbol, now) {
+		const endTime = Math.floor(now / interval) * interval - 1;
+		const rows = await call("klines", {
+			symbol,
+			interval: "15m",
+			limit: 180,
+			endTime
+		});
+		if (rows.length !== 180) throw Error("Histórico incompleto");
+		const candles = rows.map(([time, o, h, l, c, v, closeTime], i) => {
+			if (closeTime !== endTime - (179 - i) * interval || time !== closeTime - interval + 1 || ![
+				o,
+				h,
+				l,
+				c,
+				v
+			].every((n) => Number.isFinite(+n) && +n >= 0) || +l <= 0) throw Error("Histórico inconsistente");
+			return {
+				time,
+				open: +o,
+				high: +h,
+				low: +l,
+				close: +c,
+				volume: +v
+			};
+		});
+		const prices = candles.map((c) => c.close);
+		const slow = calcEMASeries(prices, 80).at(-1);
+		const features = extractMarketFeatures(candles, { macroTrend: Math.max(-1, Math.min(1, (calcEMASeries(prices, 35).at(-1) / slow - 1) * 200)) });
+		if (!features) throw Error("Indicadores indisponíveis");
+		return {
+			decision: decideAction(brain, features, null, {
+				allowExploration: false,
+				regimeFilter: true
+			}),
+			features,
+			endTime
+		};
+	}
+	async function cycle(manual = false) {
+		if (!session || running || document.hidden) return;
+		running = true;
+		const current = session;
+		el("auto").disabled = !active;
+		const epoch = generation;
+		const valid = () => session === current && generation === epoch;
+		const { call, identity, now } = current;
+		const storage = "alphabot_spot_v1_" + identity;
+		try {
+			await navigator.locks.request(storage, { ifAvailable: true }, async (lock) => {
+				if (!lock) throw Error("Outra aba está consultando a conta");
+				const ledger = createSpotLedger(JSON.parse(localStorage.getItem(storage)), (value) => localStorage.setItem(storage, JSON.stringify(value)), (method, path, params) => {
+					if (method === "POST") return call("order.place", {
+						...params,
+						newOrderRespType: "RESULT"
+					}, true, () => valid() && (manual || active) && !document.hidden);
+					return call(path.endsWith("myTrades") ? "myTrades" : "order.status", params, true);
+				});
+				if (!valid()) return;
+				current.ledger = ledger;
+				display(ledger);
+				const recovered = await ledger.run();
+				if (!valid()) return;
+				display(ledger);
+				const { position, closed, journal } = ledger.snapshot();
+				const symbol = position?.symbol ?? el("symbol").value;
+				const [account, ticker] = await Promise.all([call("account.status", {}, true), call("ticker.price", { symbol })]);
+				if (!valid()) return;
+				const free = (asset) => Number(account.balances.find((b) => b.asset === asset)?.free ?? 0);
+				const price = Number(ticker.price);
+				if (!account.canTrade || ticker.symbol !== symbol || !(price > 0 && Number.isFinite(price))) throw Error("Confira permissões e preços da Testnet");
+				el("balance").textContent = fmt(free("USDT")) + " USDT";
+				el("price").textContent = symbol + " · " + fmt(price) + " USDT";
+				el("status").textContent = "Conta verificada · " + new Date(now()).toLocaleTimeString("pt-BR");
+				if (recovered || !active && !manual) return;
+				let result;
+				if (position) {
+					const change = price / position.entryPrice - 1;
+					if (!manual && change > -.009 && change < .0155) return;
+					const info = await call("exchangeInfo", { symbol });
+					const step = Number(info.symbols[0].filters.find((f) => f.filterType === "LOT_SIZE")?.stepSize);
+					const qty = Math.floor(position.brokerQty / step + 1e-9) * step;
+					if (!(step > 0 && qty > 0 && qty <= free(symbol.slice(0, -4)) + 1e-10)) throw Error("Saldo ou lote incompatível com a posição");
+					if (!valid()) return;
+					result = await ledger.run({
+						symbol,
+						side: "SELL",
+						type: "MARKET",
+						quantity: qty.toFixed(8)
+					}, {
+						decisionId: position.decisionId,
+						stepSize: step
+					}, "Mobile");
+				} else {
+					if (manual) return;
+					const day = new Date(now()).toISOString().slice(0, 10);
+					if (closed.filter((t) => t.time.startsWith(day)).reduce((sum, t) => sum + t.pnlUsd, 0) <= -2 || free("USDT") < 20) throw Error("Limite diário ou saldo insuficiente");
+					const candle = Math.floor(now() / interval) * interval - 1;
+					if (lastCandle === candle || journal.some((t) => t.context?.candle === candle)) return;
+					const { decision, features, endTime } = await signal(call, symbol, now());
+					if (!valid() || !active) return;
+					lastCandle = endTime;
+					el("signal").textContent = decision.action === "BUY" ? "Sinal de compra" : "Aguardando compra · " + decision.reason;
+					if (decision.action !== "BUY") return;
+					result = await ledger.run({
+						symbol,
+						side: "BUY",
+						type: "MARKET",
+						quoteOrderQty: "20.00"
+					}, {
+						candle: endTime,
+						entryStateKey: features.stateKey,
+						entryVector: features.featureVector
+					}, "Mobile");
+				}
+				if (!result.ok) throw Error(result.error);
+			});
+		} catch (error) {
+			if (valid()) {
+				pause();
+				el("status").textContent = "Automático pausado · " + error.message;
+			}
+		} finally {
+			running = false;
+			el("auto").disabled = false;
+			if (session === current && current.ledger) display(current.ledger);
+		}
+	}
+	el("connect").onsubmit = async (event) => {
+		event.preventDefault();
+		if (!navigator.locks || !crypto.subtle) {
+			el("status").textContent = "Abra no Chrome atualizado via HTTPS.";
+			return;
+		}
+		el("submit").disabled = true;
+		el("status").textContent = "Verificando a conta na Binance Spot Testnet…";
+		try {
+			let client;
+			const connection = openTestnet(el("key").value.trim(), el("secret").value.trim(), () => {
+				if (client && session === client) disconnect();
+			});
+			event.target.reset();
+			client = await connection;
+			session = client;
+			el("connect").hidden = true;
+			el("controls").hidden = false;
+			el("signal").textContent = "Automático pausado";
+			await cycle();
+		} catch (error) {
+			el("status").textContent = error.message;
+		} finally {
+			el("submit").disabled = false;
+		}
+	};
+	el("disconnect").onclick = disconnect;
+	el("symbol").onchange = () => {
+		lastCandle = 0;
+		cycle();
+	};
+	el("auto").onclick = () => {
+		if (active) {
+			pause();
+			el("signal").textContent = "Automático pausado";
+		} else if (!running && session) {
+			active = true;
+			lastCandle = 0;
+			el("auto").textContent = "Pausar automático";
+			el("signal").textContent = "Monitorando o mercado";
+			cycle();
+		}
+	};
+	el("sell").onclick = () => {
+		pause();
+		cycle(true);
+	};
+	document.addEventListener("visibilitychange", () => {
+		if (document.hidden) {
+			pause();
+			el("signal").textContent = "Automático pausado ao sair da tela";
+		} else cycle();
+	});
+	setInterval(() => {
+		if (!document.hidden) cycle();
+	}, 1e4);
+})();
+</script></html>
