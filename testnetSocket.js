@@ -2,7 +2,8 @@ const encoder = new TextEncoder();
 const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2,'0')).join('');
 
 export async function openTestnet(apiKey, secret, disconnected) {
-  const key = await crypto.subtle.importKey('raw', encoder.encode(secret),
+  const publicOnly = apiKey === null && secret === null;
+  const key = publicOnly ? null : await crypto.subtle.importKey('raw', encoder.encode(secret),
     {name:'HMAC', hash:'SHA-256'}, false, ['sign']);
   secret = '';
   const socket = new WebSocket('wss://ws-api.testnet.binance.vision/ws-api/v3');
@@ -56,6 +57,7 @@ export async function openTestnet(apiKey, secret, disconnected) {
     const before = Date.now();
     const {serverTime} = await call('time');
     offset = Math.round(serverTime - (before + Date.now())/2);
+    if (publicOnly) return {call, close:()=>socket.close(), now:()=>Date.now()+offset};
     const account = await call('account.status',{},true);
     if (!account.canTrade || !account.uid) throw Error('Conta sem permissão de negociação Spot');
     const identity = hex(await crypto.subtle.digest('SHA-256', encoder.encode('testnet:'+account.uid)));

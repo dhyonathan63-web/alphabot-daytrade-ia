@@ -1,3 +1,4 @@
+import {trainDirection} from './direction.js';
 import { createSpotLedger } from './spotCore.js';
 import { openTestnet } from './testnetSocket.js';
 import { createInitialBrain, decideAction } from './src/engine/rlAgent.js';
@@ -85,6 +86,7 @@ async function cycle(manual=false) {
       const saved=JSON.parse(localStorage.getItem(storage));
       const ledger=createSpotLedger(saved, value=>localStorage.setItem(storage,JSON.stringify(value)),
         (method,path,params)=>{
+          log(method==='POST'?'Solicitando ordem · '+params.side+' '+params.symbol:'Conferindo execução na Testnet');
           if(method==='POST') return call('order.place',{...params,newOrderRespType:'RESULT'},true,
             ()=>valid() && (manual || active) && !document.hidden);
           return call(path.endsWith('myTrades')?'myTrades':'order.status',params,true);
@@ -194,3 +196,91 @@ document.addEventListener('visibilitychange',()=>{
   } else cycle();
 });
 setInterval(()=>{if(!document.hidden) cycle();},10000);
+
+function log(message){
+  const line=document.createElement('p');
+  line.textContent=new Date().toLocaleTimeString('pt-BR')+'  ·  '+message;
+  const feed=el('feed');
+  feed.prepend(line);
+  if(feed.children.length>40) feed.lastChild.remove();
+}
+for(const id of ['signal','status','last']){
+  let previous='';
+  new MutationObserver(()=>{
+    const value=el(id).textContent;
+    if(value && value!==previous && !value.startsWith('Conta verificada ·') ) log(value);
+    previous=value;
+  }).observe(el(id),{childList:true});
+}
+let promptInstall;
+if('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(()=>log('Instalação indisponível neste navegador'));
+window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();promptInstall=e;});
+el('install').onclick=()=>{
+  if(promptInstall){
+    promptInstall.prompt();
+    promptInstall=null;
+  } else el('help').hidden=!el('help').hidden;
+};
+if(matchMedia('(display-mode: standalone)').matches) el('install').hidden=true;
+window.addEventListener('appinstalled',()=>{el('install').hidden=true;});
+
+function plot(prices){
+  const data=prices.slice(-96);
+  const min=Math.min(...data),max=Math.max(...data);
+  const canvas=el('chart');
+  canvas.hidden=false;
+  const ctx=canvas.getContext('2d');
+  ctx.clearRect(0,0,800,260);
+  ctx.beginPath();
+  data.forEach((price,i)=>ctx.lineTo(i*800/95,max===min?130:244-228*(price-min)/(max-min)));
+  ctx.lineWidth=4;
+  ctx.strokeStyle='#55e4cb';
+  ctx.stroke();
+  ctx.lineTo(800,260);
+  ctx.lineTo(0,260);
+  const fill=ctx.createLinearGradient(0,0,0,260);
+  fill.addColorStop(0,'#55e4cb66');
+  fill.addColorStop(1,'#55e4cb00');
+  ctx.fillStyle=fill;
+  ctx.fill();
+  const delta=(prices.at(-1)/prices.at(-97)-1)*100;
+  el('quote').textContent=fmt(prices.at(-1));
+  el('change').textContent=delta.toFixed(2)+'% · 24h';
+  el('change').className=delta<0?'loss':'good';
+  el('range').textContent='Fechamentos 24h · '+fmt(min)+' a '+fmt(max)+' USDT';
+}
+
+let refreshTimer;
+async function refresh(){
+  if(el('retry').disabled || document.hidden) return;
+  clearTimeout(refreshTimer);
+  el('retry').disabled=true;
+  let client,delay=60000;
+  log('Consultando BTCUSDT · dados públicos da Testnet');
+  try{
+    client=await openTestnet(null,null,()=>{});
+    const endTime=Math.floor(client.now()/interval)*interval-1;
+    const rows=await client.call('klines',{symbol:'BTCUSDT',interval:'15m',limit:1000,endTime});
+    const {prices,samples,hits,total,next}=trainDirection(rows,endTime);
+    plot(prices);
+    el('stamp').textContent='Último fechamento · '+new Date(endTime+1).toLocaleString('pt-BR');
+    el('samples').textContent=samples;
+    el('counts').textContent=hits+' / '+(total-hits);
+    el('score').textContent=total?(100*hits/total).toFixed(1)+'%':'Sem previsões';
+    el('forecast').textContent=next===null?'Indefinida':next?'Alta':'Sem alta';
+    el('training').textContent=prices.length+' velas · '+total+' previsões avaliadas · '+(prices.length-4-samples-total)+' abstenções';
+    log('Treino concluído · '+samples+' exemplos · '+hits+' acertos em '+total+' previsões');
+    delay=Math.max(5000,endTime+interval+3000-client.now());
+  }catch{
+    el('stamp').textContent='Sem atualização · dados indisponíveis ou desatualizados';
+    el('training').textContent='Treino pausado · nova tentativa em 1 minuto';
+    log('Sem série válida da Testnet · nenhuma atualização');
+  }finally{
+    client?.close();
+    el('retry').disabled=false;
+    refreshTimer=setTimeout(refresh,delay);
+  }
+}
+el('retry').onclick=refresh;
+document.addEventListener('visibilitychange',()=>{if(!document.hidden) refresh();});
+refresh();

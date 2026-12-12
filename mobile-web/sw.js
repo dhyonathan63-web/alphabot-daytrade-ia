@@ -1,11 +1,11 @@
-const cacheName = 'alphabot-mobile-v2';
+const cacheName = self.registration.scope.endsWith('/testnet/') ? 'alphabot-testnet-v1' : 'alphabot-mobile-v2';
 const root = new URL('./', self.location.href).href;
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(cacheName).then(cache =>
     cache.addAll([root, './manifest.webmanifest', './icon-192.png', './icon-512.png'])));
 });
 self.addEventListener('activate', event => {
-  event.waitUntil(Promise.all([caches.delete('alphabot-mobile-v1'), self.clients.claim()]));
+  event.waitUntil(self.clients.claim());
 });
 self.addEventListener('fetch', event => {
   const request = event.request;
