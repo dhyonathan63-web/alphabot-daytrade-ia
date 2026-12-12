@@ -1,3 +1,4 @@
+import { TESTNET, createLedger } from './spotLedger.js';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -173,7 +174,7 @@ const AUDIT_LOG_FILE = path.join(path.resolve(process.cwd(), 'data'), 'decision_
 const SCORECARD_ARCHIVE_FILE = path.join(path.resolve(process.cwd(), 'data'), 'scorecard_archive.json');
 const lastAuditLogTs = new Map();
 
-const PORT = 3001;
+const PORT = Number(process.env.ALPHABOT_PORT || 3001);
 const BRAIN_FILE = path.join(DATA_DIR, 'brain.json');
 const EXP_FILE = path.join(DATA_DIR, 'experiences.jsonl');
 const TRADES_FILE = path.join(DATA_DIR, 'trades.jsonl');
@@ -284,25 +285,48 @@ loadLocalEnv();
 
 // In-memory broker session config (loaded from local gitignored .env if present)
 let brokerConfig = {
-  environment: 'TESTNET', // 'TESTNET' | 'LIVE'
+  environment: 'TESTNET',
   apiKey: process.env.BINANCE_TESTNET_API_KEY || '',
   apiSecret: process.env.BINANCE_TESTNET_API_SECRET || '',
-  connected: Boolean(process.env.BINANCE_TESTNET_API_KEY && process.env.BINANCE_TESTNET_API_SECRET),
+  connected: false,
 };
 
-function getBaseUrl(env) {
-  return env === 'LIVE' ? 'https://api.binance.com' : 'https://testnet.binance.vision';
+function getBaseUrl() {
+  return TESTNET;
+}
+
+const ledgers = new Map();
+function applyConfirmedRisk(result) {
+  if (!result?.trade) return;
+  serverRiskState.currentEquity = Math.max(0, serverRiskState.currentEquity + result.trade.pnlUsd);
+  serverRiskState.peakEquity = Math.max(serverRiskState.peakEquity, serverRiskState.currentEquity);
+  saveRiskStateToDisk();
+}
+
+function accountLedger() {
+  if (!brokerConfig.connected) throw Error('Conecte a Testnet');
+  ensureDataDir();
+  const session = brokerConfig;
+  const id = crypto.createHash('sha256').update(session.apiKey).digest('hex');
+  if (!ledgers.has(id)) {
+    ledgers.set(id, createLedger(path.join(DATA_DIR, 'spot-' + id + '.json'), (...args) => {
+      if (args[0] === 'POST' && emergencyStopped) throw Error('Parada de emergência');
+      if (!brokerConfig.connected || brokerConfig.apiKey !== session.apiKey) throw Error('Sessão alterada');
+      return binanceSignedRequest(...args);
+    }));
+  }
+  return ledgers.get(id);
 }
 
 function signQuery(queryString, secret) {
   return crypto.createHmac('sha256', secret).update(queryString).digest('hex');
 }
 
-async function binanceSignedRequest(method, path, params = {}) {
-  if (!brokerConfig.apiKey || !brokerConfig.apiSecret) {
+async function binanceSignedRequest(method, path, params = {}, session = brokerConfig) {
+  if (!session.apiKey || !session.apiSecret) {
     throw new Error('API Key e API Secret não configuradas.');
   }
-  const baseUrl = getBaseUrl(brokerConfig.environment);
+  const baseUrl = getBaseUrl(session.environment);
   const timestamp = Date.now();
   const query = new URLSearchParams({
     ...params,
@@ -310,20 +334,22 @@ async function binanceSignedRequest(method, path, params = {}) {
     timestamp: String(timestamp),
   }).toString();
 
-  const signature = signQuery(query, brokerConfig.apiSecret);
+  const signature = signQuery(query, session.apiSecret);
   const url = `${baseUrl}${path}?${query}&signature=${signature}`;
 
   const res = await fetch(url, {
-    method,
+    method, redirect: 'error', signal: AbortSignal.timeout(12000),
     headers: {
-      'X-MBX-APIKEY': brokerConfig.apiKey,
+      'X-MBX-APIKEY': session.apiKey,
       'Content-Type': 'application/json',
     },
   });
 
   const data = await res.json();
   if (!res.ok) {
-    throw new Error(data.msg || `Erro Binance (${res.status})`);
+    const error = new Error(data.msg || 'Erro Binance');
+    error.rejected = [-2010, -1013, -1021, -1022, -2015].includes(data.code);
+    throw error;
   }
   return data;
 }
@@ -366,22 +392,23 @@ async function getStepSize(symbol) {
   try {
     const baseUrl = getBaseUrl(brokerConfig.environment);
     const res = await fetch(`${baseUrl}/api/v3/exchangeInfo?symbol=${symbol}`);
-    if (!res.ok) return 0.00001;
+    if (!res.ok) throw Error('Falha ao consultar LOT_SIZE');
     const data = await res.json();
     const symInfo = data.symbols?.[0];
     const lotFilter = symInfo?.filters?.find((f) => f.filterType === 'LOT_SIZE');
-    const step = lotFilter ? parseFloat(lotFilter.stepSize) : 0.00001;
+    const step = Number(lotFilter?.stepSize);
+    if (!(step > 0)) throw Error('LOT_SIZE ausente');
     exchangeStepCache.set(symbol, step);
     return step;
   } catch {
-    return 0.00001;
+    throw Error('Sem confirmação do lote da Testnet');
   }
 }
 
 function roundToStep(qty, stepSize) {
   if (!stepSize || stepSize <= 0) return String(qty);
   const precision = Math.max(0, Math.round(-Math.log10(stepSize)));
-  const floored = Math.floor(qty / stepSize) * stepSize;
+  const floored = Math.floor(qty / stepSize + 1e-9) * stepSize;
   return floored.toFixed(precision);
 }
 
@@ -419,11 +446,22 @@ async function callGroqSmart(apiKey, messages, maxTokens = 900, temperature = 0.
 
 const server = http.createServer(async (req, res) => {
   const reply = (status, payload) => sendJson(res, status, payload, req);
+  if (req.method === 'POST' && req.headers.origin && !ALLOWED_ORIGINS.has(req.headers.origin) &&
+      !['http://localhost:5173', 'http://127.0.0.1:5173'].includes(req.headers.origin)) {
+    return reply(403, { ok:false, error:'Origem não autorizada' });
+  }
   if (req.method === 'OPTIONS') {
     return reply(204, {});
   }
 
   try {
+    if (req.method === 'GET' && req.url === '/api/arena/v6') {
+      const file = path.join(DATA_DIR, 'shadow_v6', 'status.json');
+      const worker = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+      return reply(200, { worker, fresh: !!worker && Date.now() - Date.parse(worker.heartbeat) < 240000,
+        evolution: autoEvoState.lastOutcome });
+    }
+
     // 1. Health & status (never exposes API keys to frontend)
     if (req.method === 'GET' && req.url === '/api/broker/status') {
       return reply(200, {
@@ -489,29 +527,29 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && req.url === '/api/position/sync') {
       const body = await readBody(req);
+      if (brokerConfig.connected) {
+        const confirmed = accountLedger().snapshot().position;
+        if (confirmed || body.position?.decisionId) return reply(200, {ok:true, openPosition:confirmed});
+      }
       saveOpenPositionToDisk(body.position || null);
       return reply(200, { ok: true, openPosition: activeServerPosition });
     }
 
-    // 2. Connect & verify broker account (Item 5: LIVE locked unless explicit confirmation phrase)
+    // Verify a Testnet account
     if (req.method === 'POST' && req.url === '/api/broker/connect') {
       const body = await readBody(req);
-      const requestedEnv = body.environment === 'LIVE' ? 'LIVE' : 'TESTNET';
-      if (requestedEnv === 'LIVE' && body.confirmLivePhrase !== 'CONFIRMAR CONTA REAL') {
-        return reply(403, {
-          ok: false,
-          error: 'Modo LIVE travado por segurança. Digite exatamente "CONFIRMAR CONTA REAL" para desbloquear.',
-        });
-      }
-      brokerConfig = {
-        environment: requestedEnv,
+      if (body.environment && body.environment !== 'TESTNET') return reply(403, {ok:false, error:'Somente TESTNET'});
+      const previous = brokerConfig;
+      const candidate = {
+        environment: 'TESTNET',
         apiKey: String(body.apiKey || '').trim(),
         apiSecret: String(body.apiSecret || '').trim(),
         connected: false,
       };
 
-      const account = await binanceSignedRequest('GET', '/api/v3/account');
-      brokerConfig.connected = true;
+      const account = await binanceSignedRequest('GET', '/api/v3/account', {}, candidate);
+      if (brokerConfig !== previous) throw Error('Sessão alterada');
+      brokerConfig = {...candidate, connected:true};
 
       const balances = (account.balances || [])
         .filter((b) => parseFloat(b.free) > 0 || parseFloat(b.locked) > 0)
@@ -548,112 +586,21 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, balances });
     }
 
-    // 4b. Fetch real recent executed orders directly from Binance Testnet / Live + live PnL (GANHOU / PERDEU)
     if (req.method === 'GET' && req.url === '/api/broker/orders') {
-      const syms = ['ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'BTCUSDT', 'XRPUSDT'];
-      const baseUrl = getBaseUrl(brokerConfig.environment);
-
-      // Fetch live ticker prices to compute real-time PnL for each Binance order
-      const livePrices = {};
+      const ledger = accountLedger();
+      let error = null;
       try {
-        const pRes = await fetch(`${baseUrl}/api/v3/ticker/price`);
-        if (pRes.ok) {
-          const pList = await pRes.json();
-          for (const p of pList) {
-            if (syms.includes(p.symbol)) livePrices[p.symbol] = parseFloat(p.price);
-          }
-        }
-      } catch {
-        // ignore price fetch error
+        applyConfirmedRisk(await ledger.run());
+      } catch (err) {
+        error = err.message;
       }
-
-      const results = await Promise.all(
-        syms.map(async (sym) => {
-          try {
-            const list = await binanceSignedRequest('GET', '/api/v3/allOrders', {
-              symbol: sym,
-              limit: '10',
-            });
-            return Array.isArray(list) ? list : [];
-          } catch {
-            return [];
-          }
-        })
-      );
-
-      // Match real Entry -> Exit round-trips per symbol (never double-count exit orders as new losing trades!)
-      const allRaw = results.flat().filter((o) => o.status === 'FILLED');
-      const bySym = {};
-      for (const o of allRaw) {
-        if (!bySym[o.symbol]) bySym[o.symbol] = [];
-        bySym[o.symbol].push(o);
-      }
-
-      const enriched = [];
-      for (const sym of Object.keys(bySym)) {
-        const list = bySym[sym].sort((a, b) => (a.time || 0) - (b.time || 0));
-        const usedAsExit = new Set();
-
-        for (let i = 0; i < list.length; i++) {
-          if (usedAsExit.has(i)) continue;
-          const o = list[i];
-          const qty = parseFloat(o.executedQty || '0');
-          const quote = parseFloat(o.cummulativeQuoteQty || '0');
-          const avgPrice = qty > 0 ? quote / qty : 0;
-
-          // Pair with next unused opposite-side order as its real Exit
-          let exitIdx = -1;
-          for (let j = i + 1; j < list.length; j++) {
-            if (!usedAsExit.has(j) && list[j].side !== o.side) {
-              exitIdx = j;
-              break;
-            }
-          }
-
-          let refPrice = livePrices[sym] || avgPrice;
-          let isClosedPair = false;
-          if (exitIdx !== -1) {
-            usedAsExit.add(exitIdx);
-            const ex = list[exitIdx];
-            const exQty = parseFloat(ex.executedQty || '0');
-            const exQuote = parseFloat(ex.cummulativeQuoteQty || '0');
-            refPrice = exQty > 0 ? exQuote / exQty : refPrice;
-            isClosedPair = true;
-          }
-
-          const rawPct =
-            avgPrice > 0
-              ? o.side === 'BUY'
-                ? (refPrice - avgPrice) / avgPrice
-                : (avgPrice - refPrice) / avgPrice
-              : 0;
-          const netPct = rawPct - 0.001; // 0.10% fee
-          const pnlUsd = quote * netPct;
-
-          enriched.push({
-            orderId: o.orderId,
-            symbol: o.symbol,
-            side: o.side,
-            status: isClosedPair ? 'FECHADA' : 'ABERTA',
-            qty,
-            quote,
-            avgPrice,
-            refPrice,
-            pnlUsd: Number(pnlUsd.toFixed(2)),
-            pnlPct: Number((netPct * 100).toFixed(2)),
-            outcome: pnlUsd >= 0 ? 'SUCESSO' : 'PERDEU',
-            isClosedPair,
-            timeRaw: o.time || 0,
-            time: new Date(o.time).toLocaleTimeString('pt-BR'),
-          });
-        }
-      }
-
-      const merged = enriched.sort((a, b) => b.timeRaw - a.timeRaw).slice(0, 25);
-      return sendJson(res, 200, { ok: true, orders: merged });
+      const { closed, candidate, pending, position, journal } = ledger.snapshot();
+      return reply(200, { ok: true, orders: closed.reverse(), candidate, position, error,
+        pending: pending?.status || (pending ? 'VERIFICANDO' : null), decisions: journal.length,
+        checkedAt: new Date().toISOString() });
     }
 
-    // 5. Place real MARKET order on Binance Testnet / Live
+    // Spot Testnet only
     if (req.method === 'POST' && req.url === '/api/broker/order') {
       if (emergencyStopped) {
         return reply(423, { ok: false, code: 'EMERGENCY_STOP', error: 'PARADA DE EMERGÊNCIA ATIVA — todas as ordens estão bloqueadas.' });
@@ -667,6 +614,12 @@ const server = http.createServer(async (req, res) => {
       const upperSym = String(symbol).toUpperCase();
       const upperSide = String(side).toUpperCase();
 
+      if (!brokerConfig.connected || !['BUY','SELL'].includes(upperSide) ||
+          (upperSide === 'BUY' ? isClosing || !Number.isFinite(+quoteOrderQty) || +quoteOrderQty <= 0 :
+            !isClosing || quoteOrderQty || !Number.isFinite(+quantity) || +quantity <= 0)) {
+        return reply(400, {ok:false, error:'Entrada BUY ou saída SELL Testnet inválida'});
+      }
+      const ledger = accountLedger();
       // Server-side Risk Enforcement: daily loss (5%), max drawdown (8%), max position size (35%)
       let orderUsd = Number(quoteOrderQty || 0);
       if (orderUsd <= 0 && Number(quantity || 0) > 0) {
@@ -713,6 +666,7 @@ const server = http.createServer(async (req, res) => {
         type: 'MARKET',
       };
 
+      let stepSize;
       if (quoteOrderQty) {
         params.quoteOrderQty = Number(quoteOrderQty).toFixed(2);
       } else if (quantity) {
@@ -725,29 +679,18 @@ const server = http.createServer(async (req, res) => {
             sellQty = Math.min(sellQty, parseFloat(bal.free));
           }
         }
-        const stepSize = await getStepSize(upperSym);
+        stepSize = await getStepSize(upperSym);
         params.quantity = roundToStep(sellQty, stepSize);
       } else {
         return sendJson(res, 400, { ok: false, error: 'Informe quoteOrderQty ou quantity.' });
       }
 
-      const order = await binanceSignedRequest('POST', '/api/v3/order', params);
-
-      const executedQty = parseFloat(order.executedQty || '0');
-      const cummulativeQuoteQty = parseFloat(order.cummulativeQuoteQty || '0');
-      const avgPrice = executedQty > 0 ? cummulativeQuoteQty / executedQty : 0;
-
-      return sendJson(res, 200, {
-        ok: true,
-        orderId: order.orderId,
-        symbol: order.symbol,
-        side: order.side,
-        status: order.status,
-        executedQty,
-        cummulativeQuoteQty,
-        avgPrice,
-        transactTime: order.transactTime,
-      });
+      if (emergencyStopped || ledger !== accountLedger()) throw Error('Execução interrompida');
+      const {entryStateKey, entryVector, entrySignals, slPct, tpPct, entryTime, decisionId, exitReason} = body.context || {};
+      const result = await ledger.run(params, {stepSize, entryStateKey, entryVector, entrySignals, slPct, tpPct, entryTime, decisionId, exitReason});
+      applyConfirmedRisk(result);
+      saveOpenPositionToDisk(result.position);
+      return reply(200, result);
     }
 
     // 5b. Dedicated TESTNET-ONLY Order Bridge for Ômega (NEVER allows LIVE / real money)
@@ -769,13 +712,13 @@ const server = http.createServer(async (req, res) => {
       const upperSym = String(body.symbol || '').toUpperCase();
       const upperSide = String(body.side || '').toUpperCase();
       const quoteUsd = Number(body.quoteOrderQty || 0);
-      const isClosing = Boolean(body.isClosing);
+
       if (!upperSym || !['BUY', 'SELL'].includes(upperSide) || quoteUsd <= 0) {
         return reply(400, { ok: false, error: 'symbol, side (BUY/SELL) e quoteOrderQty > 0 são obrigatórios.' });
       }
-      if (!isClosing) {
-        const riskCheck = enforceServerRiskLimits(quoteUsd, false);
-        if (!riskCheck.allowed) {
+      if (upperSide === 'BUY') {
+        const riskCheck = evaluateServerRisk(quoteUsd, false);
+        if (riskCheck.blocked) {
           return reply(riskCheck.status, { ok: false, code: riskCheck.code, error: riskCheck.error });
         }
       }
@@ -799,21 +742,13 @@ const server = http.createServer(async (req, res) => {
         const stepSize = await getStepSize(upperSym);
         params.quantity = roundToStep(sellQty, stepSize);
       }
-      const order = await binanceSignedRequest('POST', '/api/v3/order', params);
-      const executedQty = parseFloat(order.executedQty || '0');
-      const cummulativeQuoteQty = parseFloat(order.cummulativeQuoteQty || '0');
-      return reply(200, {
-        ok: true,
-        bot: 'Ômega',
-        environment: 'TESTNET',
-        orderId: order.orderId,
-        symbol: order.symbol,
-        side: order.side,
-        status: order.status,
-        executedQty,
-        cummulativeQuoteQty,
-        avgPrice: executedQty > 0 ? cummulativeQuoteQty / executedQty : 0,
-      });
+      const ledger = accountLedger();
+      const pos = ledger.snapshot().position;
+      if (emergencyStopped || (upperSide === 'SELL' && pos?.source !== 'Omega')) throw Error('Saída Ômega bloqueada');
+      const result = await ledger.run(params, {source:'Omega', decisionId:pos?.decisionId}, 'Omega');
+      applyConfirmedRisk(result);
+      return reply(200, { ...result, bot:'Ômega', environment:'TESTNET', symbol:upperSym, side:upperSide,
+        cummulativeQuoteQty:result.avgPrice * result.executedQty });
     }
 
     // 6. AI Supervisor via Groq (uses local .env key securely)
@@ -1382,10 +1317,21 @@ Escreva UMA única regra curta, prática e acionável em português (máximo 18 
 
 // Server-side 10s Position Watchdog: protects Stop Loss / Break-Even / Take Profit even if browser tab closes
 setInterval(async () => {
-  if (watchdogBusy || !activeServerPosition || !activeServerPosition.symbol || !activeServerPosition.entryPrice) return;
+  if (watchdogBusy) return;
   watchdogBusy = true;
   try {
+    if (brokerConfig.connected) {
+      const ledger = accountLedger();
+      applyConfirmedRisk(await ledger.run());
+      const {position} = ledger.snapshot();
+      if (position && position.source !== 'Omega' && position.decisionId !== activeServerPosition?.decisionId) {
+        saveOpenPositionToDisk(position);
+      } else if (!position && activeServerPosition?.decisionId) {
+        saveOpenPositionToDisk(null);
+      }
+    }
     const pos = activeServerPosition;
+    if (!pos?.symbol || !pos.entryPrice) return;
     const baseUrl = getBaseUrl(brokerConfig.environment);
     const pRes = await fetch(`${baseUrl}/api/v3/ticker/price?symbol=${pos.symbol}`);
     if (!pRes.ok) return;
@@ -1418,18 +1364,23 @@ setInterval(async () => {
 
     if (closeReason) {
       let brokerOrderId = null;
-      if (brokerConfig.connected && (pos.brokerQty > 0 || pos.side === 'SHORT')) {
-        try {
-          const closeParams =
-            pos.side === 'LONG'
-              ? { symbol: pos.symbol, side: 'SELL', type: 'MARKET', quantity: roundToStep(pos.brokerQty, await getStepSize(pos.symbol)) }
-              : { symbol: pos.symbol, side: 'BUY', type: 'MARKET', quoteOrderQty: Number(pos.notional || 20).toFixed(2) };
-          const ord = await binanceSignedRequest('POST', '/api/v3/order', closeParams);
-          brokerOrderId = ord?.orderId || null;
-        } catch {}
+      let pnlUsd;
+      if (pos.brokerQty > 0 || pos.brokerOrderId) {
+        if (!brokerConfig.connected || emergencyStopped || pos.side !== 'LONG' || !pos.decisionId) return;
+        const stepSize = await getStepSize(pos.symbol);
+        const quantity = roundToStep(pos.brokerQty, stepSize);
+        const result = await accountLedger().run({symbol:pos.symbol,side:'SELL',type:'MARKET',quantity},
+          {decisionId:pos.decisionId, stepSize}, 'Watchdog');
+        if (!result.trade) {
+          saveOpenPositionToDisk(result.position);
+          return;
+        }
+        brokerOrderId = result.orderId;
+        pnlUsd = result.trade.pnlUsd;
+      } else {
+        pnlUsd = Number(((pos.notional || 0) * (rawPnlPct - 0.001)).toFixed(2));
       }
-      const netPnlPct = rawPnlPct - 0.001;
-      const pnlUsd = Number(((pos.notional || 0) * netPnlPct).toFixed(2));
+      const netPnlPct = pnlUsd / pos.notional;
       serverRiskState.currentEquity = Number(Math.max(0, serverRiskState.currentEquity + pnlUsd).toFixed(2));
       if (serverRiskState.currentEquity > serverRiskState.peakEquity) serverRiskState.peakEquity = serverRiskState.currentEquity;
       saveRiskStateToDisk();
@@ -1509,6 +1460,16 @@ setInterval(() => {
   triggerAutoEvolution('scheduled');
 }, AUTO_EVO_INTERVAL_MS);
 
+if (brokerConfig.apiKey && brokerConfig.apiSecret) {
+  const initial = brokerConfig;
+  try {
+    await binanceSignedRequest('GET', '/api/v3/account');
+    initial.connected = true;
+  } catch {
+    console.warn('Falha ao verificar conta Testnet. Ponte desconectada.');
+  }
+}
+
 server.listen(PORT, () => {
-  console.log(`AlphaBot Broker Bridge rodando em http://localhost:${PORT} (Auto-Evolução ativa: a cada 6h, Paper/Testnet ONLY)`);
+  console.log(`AlphaBot Broker Bridge rodando em http://localhost:${server.address().port} (Auto-Evolução ativa: a cada 6h, Paper/Testnet ONLY)`);
 });

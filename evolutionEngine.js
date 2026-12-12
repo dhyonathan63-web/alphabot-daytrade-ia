@@ -327,6 +327,7 @@ export async function runGeneticEvolution(generations = 3, popSize = 20) {
   ensureDir();
   const state = loadChampionDNA();
   const symbols = EVOLUTION_POLICY.symbols;
+  const lastClosed = [];
   const perSymbol = EVOLUTION_POLICY.candlesPerSymbol; // 2,500 x 4 = 10,000 candles
 
   const allRowsBySym = [];
@@ -336,7 +337,10 @@ export async function runGeneticEvolution(generations = 3, popSize = 20) {
   let totalCandles = 0;
 
   for (const sym of symbols) {
-    const candles = await fetchPaginatedKlines(sym, EVOLUTION_POLICY.interval, perSymbol);
+    const batch = await fetchPaginatedKlines(sym, EVOLUTION_POLICY.interval, perSymbol + 1);
+    const candles = batch.filter(c => c.time + 900000 <= Date.now()).slice(-perSymbol);
+    if (candles.length !== perSymbol) throw Error('Histórico incompleto: ' + sym);
+    lastClosed.push(candles.at(-1).time);
     totalCandles += candles.length;
     const rows = precomputeDataset(candles);
     allRowsBySym.push(rows);
@@ -347,6 +351,10 @@ export async function runGeneticEvolution(generations = 3, popSize = 20) {
     lockedTestSlices.push(rows.slice(s2));
   }
 
+  const dataset = lastClosed.join(',');
+  if (loadEvolutionLog(20).some(record => record.dataset === dataset)) {
+    return { ...state, skipped: true, rejectReason: 'Aguardando velas inéditas' };
+  }
   let bestDNA = { ...DEFAULT_DNA, ...state.dna, minAtrPct: 0.0042 };
   let bestTrain = evaluateDNAOnRows(bestDNA, trainSlices);
   let bestVal = evaluateDNAOnRows(bestDNA, valSlices);
@@ -397,6 +405,7 @@ export async function runGeneticEvolution(generations = 3, popSize = 20) {
     .join('+')}`;
 
   const logEntry = {
+    dataset,
     generation: genCount,
     improved,
     timestamp: new Date().toISOString(),
@@ -469,7 +478,7 @@ export async function runGeneticEvolution(generations = 3, popSize = 20) {
     };
   }
 
-  const status = 'APROVADO_APENAS_TESTNET';
+  const status = 'SHADOW_ONLY';
   const nextState = {
     generation: genCount,
     status,
@@ -484,12 +493,14 @@ export async function runGeneticEvolution(generations = 3, popSize = 20) {
     lockedTestMetrics,
     continuousMetrics,
     improved: true,
-    promoted: true,
+    promoted: false,
+    rejectReason: 'Candidato em observação',
     history: history.slice(0, 30),
     updatedAt: logEntry.timestamp,
   };
 
-  fs.writeFileSync(DNA_FILE, JSON.stringify(nextState, null, 2), 'utf-8');
+  const target = path.join(DATA_DIR, 'candidate_dna_' + Date.now() + '.json');
+  fs.writeFileSync(target, JSON.stringify(nextState, null, 2), { flag: 'wx' });
   return nextState;
 }
 

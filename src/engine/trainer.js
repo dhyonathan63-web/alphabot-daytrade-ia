@@ -128,9 +128,13 @@ function simulateSlice(initialBrain, candles, config, shouldLearn = true) {
           time: currentCandle.timeLabel,
         };
 
+        if (shouldLearn && currentCandle.time <= config.learnAfter) {
+          openPos = null;
+          continue;
+        }
         trades.push(closedTrade);
         if (shouldLearn) {
-          brain = learnFromTrade(brain, closedTrade, features);
+          brain = learnFromTrade(brain, closedTrade, features, false);
         }
         equityCurve.push({ step: trades.length, equity: Number(balance.toFixed(2)) });
         openPos = null;
@@ -191,10 +195,10 @@ export function trainOnHistoricalCandles(initialBrain, candles, config) {
   const trainCandles = candles.slice(0, splitIdx);
   const blindCandles = candles.slice(Math.max(0, splitIdx - 35)); // include 35-candle warmup
 
-  const trainRun = simulateSlice(initialBrain, trainCandles, config, true);
+  const trainRun = simulateSlice(structuredClone(initialBrain), trainCandles, config, true);
   const blindRun = simulateSlice(trainRun.brain, blindCandles, config, false);
 
-  saveBrain(trainRun.brain);
+  if (!config.shadow) saveBrain(trainRun.brain);
 
   return {
     brain: trainRun.brain,

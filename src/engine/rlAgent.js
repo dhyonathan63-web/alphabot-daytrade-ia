@@ -347,7 +347,7 @@ export function decideAction(brain, features, openPosition = null, options = {})
 /**
  * Updates Q-Table, runs MLP Backpropagation + Experience Replay, and adapts indicator weights.
  */
-export function learnFromTrade(brain, closedTrade, nextFeatures) {
+export function learnFromTrade(brain, closedTrade, nextFeatures, persist = true) {
   const { entryStateKey, entryVector, side, pnlPct, entrySignals, exitReason } = closedTrade;
   const entryAction = side === 'LONG' ? 'BUY' : 'SELL';
   const actionIdx = side === 'LONG' ? 0 : 1;
@@ -450,6 +450,6 @@ export function learnFromTrade(brain, closedTrade, nextFeatures) {
     lessonsLearned,
   };
 
-  saveBrain(updatedBrain);
+  if (persist) saveBrain(updatedBrain);
   return updatedBrain;
 }

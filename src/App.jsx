@@ -17,7 +17,7 @@ import {
 } from './engine/marketFeed';
 import { extractMarketFeatures, calcEMASeries } from './engine/indicators';
 import {
-  loadBrain, saveBrain, resetBrainStorage, exportBrainJSON,
+  loadBrain, resetBrainStorage, exportBrainJSON,
   importBrainJSON, decideAction, learnFromTrade
 } from './engine/rlAgent';
 import { trainOnHistoricalCandles } from './engine/trainer';
@@ -144,8 +144,8 @@ export default function App() {
 
   // Broker (Binance Testnet / Live) state
   const [showBrokerPanel, setShowBrokerPanel] = useState(false);
-  const [brokerEnv, setBrokerEnv] = useState('TESTNET');
-  const [confirmLivePhrase, setConfirmLivePhrase] = useState('');
+  const brokerEnv = 'TESTNET';
+
   const [brokerKey, setBrokerKey] = useState('');
   const [brokerSecret, setBrokerSecret] = useState('');
   const [brokerConnected, setBrokerConnected] = useState(false);
@@ -217,6 +217,7 @@ export default function App() {
     trend4h,
     btcMomentum,
     orderBookImbalance: orderBook.imbalance,
+    buyPressurePct: orderBook.buyPressurePct,
     championDNA,
   });
 
@@ -245,6 +246,7 @@ export default function App() {
       trend4h,
       btcMomentum,
       orderBookImbalance: orderBook.imbalance,
+      buyPressurePct: orderBook.buyPressurePct,
       championDNA,
     };
   }, [
@@ -252,14 +254,65 @@ export default function App() {
     stopLossPct, takeProfitPct, useDynamicATR, regimeFilter, trailingStop, positionSizePct,
     maxPositionLimitPct, dailyMaxLossPct, maxDrawdownLimitPct, circuitBreakerTripped,
     emergencyStopped, brokerConnected, executeOnBroker,
-    macroTrend, trend4h, btcMomentum, orderBook.imbalance, championDNA,
+    macroTrend, trend4h, btcMomentum, orderBook.imbalance, orderBook.buyPressurePct, championDNA,
   ]);
+
+  const executionBusy = useRef(false);
+  const [arena, setArena] = useState(null);
+  const [research, setResearch] = useState(null);
+  const executeSpot = useCallback(async (payload) => {
+    if (executionBusy.current) return;
+    executionBusy.current = true;
+    try {
+      const response = await fetch(apiUrl('/api/broker/order'), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const result = await response.json();
+      if (!result.ok) throw Error(result.error);
+      setOpenPosition(result.position);
+      setBrokerError('');
+      if (result.trade) {
+        setBrokerOrders(previous => [result.trade, ...previous.filter(t => t.decisionId !== result.trade.decisionId)]);
+      }
+    } catch (error) {
+      setBrokerError(error.message);
+      setAiGateLog('Testnet · ' + error.message);
+    } finally {
+      executionBusy.current = false;
+      orderLockRef.current = false;
+    }
+  }, [apiUrl]);
+
+  const submitEntry = useCallback((pos) => {
+    const current = stateRef.current;
+    if (!current.botRunning || current.emergencyStopped || current.openPosition || current.circuitBreakerTripped) {
+      orderLockRef.current = false;
+      return;
+    }
+    if (!current.brokerConnected || !current.executeOnBroker) {
+      setOpenPosition(pos);
+      return;
+    }
+    if (pos.side !== 'LONG') {
+      orderLockRef.current = false;
+      return;
+    }
+    executeSpot({ symbol: pos.symbol, side: 'BUY', quoteOrderQty: pos.notional, context: pos });
+  }, [executeSpot]);
 
   // Close an open position and trigger AI learning
   const closeCurrentPosition = useCallback((exitPrice, exitReason, currentFeatures, candleTimeLabel) => {
     const s = stateRef.current;
     const pos = s.openPosition;
     if (!pos) return;
+    if (pos.brokerQty || pos.brokerOrderId) {
+      if (s.brokerConnected && s.executeOnBroker && pos.side === 'LONG') {
+        executeSpot({ symbol: pos.symbol, side: 'SELL', quantity: pos.brokerQty,
+          isClosing: true, context: { decisionId: pos.decisionId, exitReason } });
+      } else setAiGateLog('Saída pendente. Verifique a conexão Testnet.');
+      return;
+    }
 
     const rawPnlPct =
       pos.side === 'LONG'
@@ -288,30 +341,6 @@ export default function App() {
     };
 
     const updatedBrain = learnFromTrade(s.brain, closedTrade, currentFeatures);
-
-    // If position was opened on Binance Spot Broker, close it on the broker too (LONG -> SELL, SHORT -> BUY back)
-    if (s.brokerConnected && s.executeOnBroker && (pos.brokerQty > 0 || pos.side === 'SHORT')) {
-      const closePayload =
-        pos.side === 'LONG'
-          ? { symbol: pos.symbol || symbol, side: 'SELL', quantity: pos.brokerQty, price: exitPrice, isClosing: true }
-          : { symbol: pos.symbol || symbol, side: 'BUY', quoteOrderQty: pos.notional, isClosing: true };
-
-      fetch(apiUrl('/api/broker/order'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(closePayload),
-      })
-        .then((r) => r.json())
-        .then((res) => {
-          if (res.ok) {
-            setTrades((prev) =>
-              prev.map((t) => (t.id === closedTrade.id ? { ...t, brokerOrderId: res.orderId } : t))
-            );
-            refreshBrokerBalances();
-          }
-        })
-        .catch(() => {});
-    }
 
     setBalance(newBalance);
     setOpenPosition(null);
@@ -356,7 +385,7 @@ export default function App() {
       setCircuitBreakerTripped(true);
       setBotRunning(false);
     }
-  }, [symbol]);
+  }, [symbol, apiUrl, syncMemoryToDisk, executeSpot]);
 
   // Evaluate AI decision & risk rules on latest candles
   const evaluateMarketTick = useCallback((updatedCandles, isCandleClosed = false) => {
@@ -393,7 +422,13 @@ export default function App() {
       const tp = pos.tpPct || (s.takeProfitPct / 100);
 
       // IA v4.1: 50% Partial Profit Taking at +55% of TP (locks real profit on Binance & moves stop to Break-Even!)
-      if (!pos.partialTaken && rawPnlPct >= tp * 0.55) {
+      if (!pos.partialTaken && rawPnlPct >= tp * 0.55 && rawPnlPct < tp && pos.decisionId &&
+          s.brokerConnected && s.executeOnBroker && pos.notional >= 30) {
+        executeSpot({ symbol: pos.symbol, side: 'SELL', quantity: pos.brokerQty / 2, isClosing: true,
+          context: { decisionId: pos.decisionId, exitReason: 'Parcial' } });
+        return;
+      }
+      if (!pos.brokerOrderId && !pos.brokerQty && !pos.partialTaken && rawPnlPct >= tp * 0.55) {
         const halfNotional = Number((pos.notional * 0.5).toFixed(2));
         const halfQty = pos.brokerQty > 0 ? Number((pos.brokerQty * 0.5).toFixed(5)) : 0;
         const partialNetPct = rawPnlPct - FEE_PER_SIDE * 2;
@@ -413,23 +448,6 @@ export default function App() {
         );
         setAiGateLog(`💰 Parcial 50% realizada em ${pos.symbol || symbol}: +${formatUSD(partialPnlUsd)} garantidos no bolso! Restante em Break-Even.`);
 
-        if (s.brokerConnected && s.executeOnBroker) {
-          const partialPayload =
-            pos.side === 'LONG' && halfQty > 0
-              ? { symbol: pos.symbol || symbol, side: 'SELL', quantity: halfQty }
-              : pos.side === 'SHORT'
-                ? { symbol: pos.symbol || symbol, side: 'BUY', quoteOrderQty: halfNotional }
-                : null;
-          if (partialPayload) {
-            fetch(apiUrl('/api/broker/order'), {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(partialPayload),
-            })
-              .then(() => refreshBrokerBalances())
-              .catch(() => {});
-          }
-        }
         return;
       }
 
@@ -527,7 +545,7 @@ export default function App() {
             rsi: features.rsi.toFixed(1),
             atrPct: (features.atrPct * 100).toFixed(3),
             macroTrend: (features.macroTrend * 100).toFixed(0) + '%',
-            buyPressurePct: orderBook.buyPressurePct,
+            buyPressurePct: s.buyPressurePct,
             recentCandles: updatedCandles.slice(-12),
           }),
         })
@@ -572,44 +590,14 @@ export default function App() {
               brokerOrderId: null,
               brokerQty: 0,
             };
-            setOpenPosition(newPos);
-
-            if (s.brokerConnected && s.executeOnBroker) {
-              const openPayload =
-                newPos.side === 'LONG'
-                  ? { symbol, side: 'BUY', quoteOrderQty: notional, price: currentPrice }
-                  : { symbol, side: 'SELL', quantity: Number((notional / currentPrice).toFixed(5)), price: currentPrice };
-
-              fetch(apiUrl('/api/broker/order'), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(openPayload),
-              })
-                .then((r) => r.json())
-                .then((res) => {
-                  if (res.ok) {
-                    setOpenPosition((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            entryPrice: res.avgPrice || prev.entryPrice,
-                            brokerOrderId: res.orderId,
-                            brokerQty: res.executedQty,
-                          }
-                        : null
-                    );
-                    refreshBrokerBalances();
-                  }
-                })
-                .catch(() => {});
-            }
+            submitEntry(newPos);
           })
           .catch(() => {
             orderLockRef.current = false;
           });
       }
     }
-  }, [closeCurrentPosition]);
+  }, [closeCurrentPosition, submitEntry, executeSpot, apiUrl, timeframe, symbol]);
 
   // Load historical candles & subscribe to live Binance WebSocket when pair/timeframe changes
   useEffect(() => {
@@ -626,15 +614,16 @@ export default function App() {
         setLoadingMarket(false);
 
         // Auto-pretrain on first launch if brain has 0 trades so it starts smart immediately
-        if (stateRef.current.brain.totalTrades === 0 && hist.length >= 60) {
-          const pre = trainOnHistoricalCandles(stateRef.current.brain, hist, {
+        if (stateRef.current.brain.totalTrades === 0 && hist.length >= 100 && !localStorage.getItem('alphabot_shadow_pre')) {
+          const pre = trainOnHistoricalCandles(stateRef.current.brain, hist.slice(0, -1), {
+            shadow: true,
             stopLossPct: stateRef.current.stopLossPct / 100,
             takeProfitPct: stateRef.current.takeProfitPct / 100,
             feePerSide: FEE_PER_SIDE,
             initialBalance: stateRef.current.initialBalance,
             positionSizePct: stateRef.current.positionSizePct / 100,
           });
-          setBrain(pre.brain);
+          localStorage.setItem('alphabot_shadow_pre', JSON.stringify(pre.brain));
           if (pre.trades && pre.trades.length > 0) {
             const tagged = pre.trades.map((t) => ({ ...t, symbol, source: 'TREINO' }));
             setTrades((prev) => [...tagged, ...prev].slice(0, 100));
@@ -657,23 +646,19 @@ export default function App() {
           setLastDecision(initDec);
         }
 
+        let series = hist;
         unsubscribe = subscribeLiveKline(
           symbol,
           timeframe,
           (liveCandle) => {
             if (!isMounted) return;
-            setCandles((prev) => {
-              if (prev.length === 0) return [liveCandle];
-              const last = prev[prev.length - 1];
-              let next;
-              if (last.time === liveCandle.time) {
-                next = [...prev.slice(0, -1), liveCandle];
-              } else {
-                next = [...prev.slice(-179), liveCandle];
-              }
-              evaluateMarketTick(next, liveCandle.isClosed);
-              return next;
-            });
+            const last = series.at(-1);
+            if (last && last.time > liveCandle.time) return;
+            series = last?.time === liveCandle.time
+              ? [...series.slice(0, -1), liveCandle]
+              : [...series.slice(-179), liveCandle];
+            setCandles(series);
+            evaluateMarketTick(series, liveCandle.isClosed);
           },
           (status) => {
             if (isMounted) setWsStatus(status);
@@ -772,8 +757,9 @@ export default function App() {
     setIsTraining(true);
     setTrainingSummary(null);
     try {
-      const hist500 = await fetchHistoricalCandles(symbol, timeframe, 500);
-      const result = trainOnHistoricalCandles(brain, hist500, {
+      const hist500 = await fetchHistoricalCandles(symbol, timeframe, 501);
+      const result = trainOnHistoricalCandles(brain, hist500.slice(0, -1), {
+        shadow: true,
         stopLossPct: stopLossPct / 100,
         takeProfitPct: takeProfitPct / 100,
         useDynamicATR,
@@ -782,7 +768,7 @@ export default function App() {
         initialBalance,
         positionSizePct: positionSizePct / 100,
       });
-      setBrain(result.brain);
+      localStorage.setItem('alphabot_shadow_manual', JSON.stringify(result.brain));
       if (result.blindMetrics) setBlindMetrics(result.blindMetrics);
       const tagged = (result.trades || []).map((t) => ({
         ...t,
@@ -793,8 +779,6 @@ export default function App() {
       if (tagged.length > 0) {
         setTrades((prev) => [...tagged, ...prev].slice(0, 120));
       }
-      const latestExps = result.brain.neuralNet?.replayBuffer?.slice(-Math.max(1, result.tradesCount)) || [];
-      syncMemoryToDisk(result.brain, tagged, latestExps);
       if (result.equityCurve && result.equityCurve.length > 1) {
         setEquityHistory(
           result.equityCurve.slice(-40).map((pt) => ({ label: `T${pt.step}`, equity: pt.equity }))
@@ -837,10 +821,20 @@ export default function App() {
       cycleIdx++;
       setContinuousStatus(`Treinando em ${target.sym} (${target.tf}) — 500 velas reais...`);
       try {
-        const hist = await fetchHistoricalCandles(target.sym, target.tf, 500);
+        const hist = await fetchHistoricalCandles(target.sym, target.tf, 501);
         if (cancelled) return;
         const s = stateRef.current;
-        const res = trainOnHistoricalCandles(s.brain, hist, {
+        const key = 'alphabot_shadow_' + target.sym + '_' + target.tf;
+        const previous = JSON.parse(localStorage.getItem(key) || 'null');
+        const closed = hist.slice(0, -1);
+        const last = closed.at(-1).time;
+        if (last <= previous?.last) {
+          setContinuousStatus('Aguardando novas velas fechadas · ' + target.sym);
+          return;
+        }
+        const res = trainOnHistoricalCandles(previous?.brain || s.brain, closed, {
+          shadow: true,
+          learnAfter: previous?.trainedThrough,
           stopLossPct: s.stopLossPct / 100,
           takeProfitPct: s.takeProfitPct / 100,
           useDynamicATR: s.useDynamicATR,
@@ -849,7 +843,8 @@ export default function App() {
           initialBalance: s.initialBalance,
           positionSizePct: s.positionSizePct / 100,
         });
-        setBrain(res.brain);
+        const trainedThrough = closed[Math.floor(closed.length * 0.7)-1].time;
+        localStorage.setItem(key, JSON.stringify({last, trainedThrough, brain:res.brain}));
         if (res.blindMetrics) setBlindMetrics(res.blindMetrics);
         const tagged = (res.trades || []).slice(0, 10).map((t) => ({
           ...t,
@@ -860,13 +855,11 @@ export default function App() {
         if (tagged.length > 0) {
           setTrades((prev) => [...tagged, ...prev].slice(0, 120));
         }
-        const latestExps = res.brain.neuralNet?.replayBuffer?.slice(-Math.max(1, res.tradesCount)) || [];
-        syncMemoryToDisk(res.brain, tagged, latestExps);
         setContinuousStatus(
-          `Ciclo ${cycleIdx} (${target.sym} ${target.tf}): +${res.tradesCount} operações aprendidas | Geração #${res.brain.generation}`
+          `Ciclo ${cycleIdx} (${target.sym} ${target.tf}): +${res.trainMetrics.tradesCount} operações de treino | Geração #${res.brain.generation}`
         );
-      } catch {
-        setContinuousStatus(`Aguardando próximo ciclo (${target.sym})...`);
+      } catch (err) {
+        setContinuousStatus(`Falha no treino (${target.sym}): ${err.message}`);
       }
     }
 
@@ -888,8 +881,19 @@ export default function App() {
       if (accRes && accRes.ok && accRes.balances) {
         setBrokerBalances(accRes.balances);
       }
+      if (!ordRes) setArena(null);
       if (ordRes && ordRes.ok && ordRes.orders) {
         setBrokerOrders(ordRes.orders);
+        setArena(ordRes);
+        if (ordRes.candidate && !executionBusy.current && !ordRes.pending) {
+          setOpenPosition(prev => {
+            if (prev && !prev.decisionId && !ordRes.position) return prev;
+            if (prev && prev.decisionId === ordRes.position?.decisionId) {
+              return { ...ordRes.position, bestPnlPct: prev.bestPnlPct };
+            }
+            return ordRes.position;
+          });
+        }
       }
     } catch {
       // ignore background refresh errors
@@ -908,7 +912,7 @@ export default function App() {
           environment: brokerEnv,
           apiKey: brokerKey,
           apiSecret: brokerSecret,
-          confirmLivePhrase: brokerEnv === 'LIVE' ? confirmLivePhrase : '',
+
         }),
       });
       const data = await res.json();
@@ -929,6 +933,8 @@ export default function App() {
     await fetch(apiUrl('/api/broker/disconnect'), { method: 'POST' }).catch(() => {});
     setBrokerConnected(false);
     setBrokerBalances([]);
+    setBrokerOrders([]);
+    setArena(null);
   };
 
   const handleResetBrain = () => {
@@ -944,6 +950,7 @@ export default function App() {
   };
 
   const handleResetAccount = () => {
+    if (openPosition?.brokerOrderId || executionBusy.current) return;
     setBalance(initialBalance);
     try { localStorage.setItem('alphabot_sim_balance', String(initialBalance)); } catch {}
     setOpenPosition(null);
@@ -1047,36 +1054,7 @@ export default function App() {
               brokerOrderId: null,
               brokerQty: 0,
             };
-            setOpenPosition(newPos);
-
-            if (stateRef.current.brokerConnected && stateRef.current.executeOnBroker) {
-              const openPayload =
-                newPos.side === 'LONG'
-                  ? { symbol: sym, side: 'BUY', quoteOrderQty: notional, price: f.price }
-                  : { symbol: sym, side: 'SELL', quantity: Number((notional / f.price).toFixed(5)), price: f.price };
-              fetch(apiUrl('/api/broker/order'), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(openPayload),
-              })
-                .then((r) => r.json())
-                .then((res) => {
-                  if (res.ok) {
-                    setOpenPosition((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            entryPrice: res.avgPrice || prev.entryPrice,
-                            brokerOrderId: res.orderId,
-                            brokerQty: res.executedQty,
-                          }
-                        : null
-                    );
-                    refreshBrokerBalances();
-                  }
-                })
-                .catch(() => {});
-            }
+            submitEntry(newPos);
             return;
           }
         } catch {
@@ -1093,7 +1071,7 @@ export default function App() {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [timeframe, symbol]);
+  }, [timeframe, symbol, apiUrl, submitEntry]);
 
   // Dynamic Pair Auto-Ranking from trades
   const pairRanking = useMemo(() => {
@@ -1173,8 +1151,12 @@ export default function App() {
         : (openPosition.entryPrice - px) / openPosition.entryPrice;
     const netPct = rawPct - FEE_PER_SIDE * 2;
     return {
-      usd: openPosition.notional * netPct,
-      pct: netPct * 100,
+      usd: openPosition.decisionId
+        ? openPosition.proceeds + openPosition.brokerQty * px * (1 - FEE_PER_SIDE) - openPosition.notional
+        : openPosition.notional * netPct,
+      pct: openPosition.decisionId
+        ? 100 * ((openPosition.proceeds + openPosition.brokerQty * px * (1 - FEE_PER_SIDE)) / openPosition.notional - 1)
+        : netPct * 100,
       mismatchSymbol: openPosition.symbol && openPosition.symbol !== symbol ? openPosition.symbol : null,
       livePrice: px,
     };
@@ -1188,7 +1170,7 @@ export default function App() {
 
   // Real Binance-style ledger: Base ($1,000) + Sum(Wins) - Sum(Losses)
   const bankLedger = useMemo(() => {
-    const useBinance = brokerConnected && filteredBrokerOrders.length > 0;
+    const useBinance = brokerConnected;
     const sourceList = useBinance
       ? filteredBrokerOrders
       : trades.filter((t) => t.source !== 'TREINO');
@@ -1276,10 +1258,10 @@ export default function App() {
       const row = byDay[dayKey];
       const pnl = Number(o.pnlUsd || 0);
       row.trades++;
-      if (pnl >= 0) {
+      if (pnl > 0) {
         row.wins++;
         row.grossWins += pnl;
-      } else {
+      } else if (pnl < 0) {
         row.losses++;
         row.grossLosses += Math.abs(pnl);
       }
@@ -1384,7 +1366,7 @@ export default function App() {
             }
             if (d.connected) {
               setBrokerConnected(true);
-              setBrokerEnv(d.environment || 'TESTNET');
+
               refreshBrokerBalances();
             }
           }
@@ -1454,6 +1436,10 @@ export default function App() {
   useEffect(() => {
     refreshBrokerBalances();
     const refreshAudit = () => {
+      fetch(apiUrl('/api/arena/v6'))
+        .then(r => r.ok ? r.json() : null)
+        .then(setResearch)
+        .catch(() => setResearch(null));
       if (bottomTab === 'audit') {
         fetch(apiUrl('/api/audit/decisions'))
           .then((r) => (r.ok ? r.json() : null))
@@ -1505,7 +1491,10 @@ export default function App() {
       const res = await fetch(apiUrl('/api/evolution/run'), { method: 'POST' });
       const data = await res.json();
       if (data && data.ok) {
-        setChampionDNA(data);
+        if (data.status === 'SHADOW_ONLY') {
+          setAiGateLog('Candidato genético salvo para observação. Campeão preservado.');
+          return;
+        }
         const vm = data.validationMetrics || data.valMetrics || data.blindMetrics;
         const lm = data.lockedTestMetrics;
         const lockedTxt = lm ? ` | Teste Travado 20%: ${lm.trades}t, ${lm.winRate}% WR, PF ${lm.profitFactor}, ${lm.netPct >= 0 ? '+' : ''}${lm.netPct}%` : '';
@@ -1603,7 +1592,7 @@ export default function App() {
                 Paper Trading (Simulado)
               </span>
               <span className="text-[11px] font-bold uppercase px-2.5 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30">
-                IA v5.0: DNA Genético #{championDNA?.generation || 4} + Q-Table Rígida + 120B
+                Arena V6 · DNA #{championDNA?.generation ?? '—'} + Q-Table Rígida + 120B
               </span>
             </div>
             <h1 className="text-2xl md:text-3xl font-black tracking-tight text-white flex items-center gap-2">
@@ -1742,6 +1731,38 @@ export default function App() {
           </div>
         )}
 
+        <section className="rounded-2xl border border-slate-700 bg-slate-900 p-4 space-y-3">
+          <div className="flex flex-wrap justify-between gap-2">
+            <h2 className="font-bold text-cyan-300">Arena Pro V6 · Spot Testnet</h2>
+            <span className="text-xs text-slate-400">Pesquisa · {research?.worker?.passed ? 'Critérios prospectivos atingidos' : 'Meta acima de 70% em avaliação'}</span>
+          </div>
+          <div className="text-xs text-slate-300">
+            Colab → PC · {research?.worker ? (research.fresh ? 'Atualizado' : 'Sem atualização recente') : 'Sem sincronização confirmada'}
+            {research?.worker?.heartbeat && <span> · {new Date(research.worker.heartbeat).toLocaleString('pt-BR')}</span>}
+            {research?.worker?.error && <p className="text-amber-300">{research.worker.error}</p>}
+            {research?.worker?.windows?.map((w, index) => <p key={index}>Janela {index+1} · {w.trades} operações · {w.wins} acertos · PF {w.pf?.toFixed(2) ?? '—'} · DD {(100*w.drawdown).toFixed(2)}%</p>)}
+            {research?.evolution && <p>{research.evolution}</p>}
+          </div>
+          {brokerConnected && arena?.candidate ? <>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm">
+              <span>Decisões concluídas · {arena.decisions}</span>
+              <span>Posições fechadas · {arena.orders.length}</span>
+              <span>Estados estudados · {Object.keys(arena.candidate).length}</span>
+              <span>Consulta · {new Date(arena.checkedAt).toLocaleTimeString('pt-BR')}</span>
+            </div>
+            {arena.pending && <p className="text-amber-300">Reconciliação · {arena.pending} {arena.error}</p>}
+            <details><summary className="cursor-pointer text-sm">Diário de perdas e hipóteses</summary>
+              {arena.orders.filter(o => o.pnlUsd < 0).slice(0,20).map(o =>
+                <p className="text-xs py-1" key={o.decisionId}>{o.time} · {o.symbol} · {o.pnlUsd.toFixed(4)} USDT · {o.hypothesis}</p>)}
+            </details>
+            <details><summary className="cursor-pointer text-sm">Ranking por retorno médio líquido</summary>
+              {Object.entries(arena.candidate).sort((a,b) => b[1].meanReturn - a[1].meanReturn).map(([key,row]) =>
+                <p className="font-mono text-xs py-1" key={key}>{JSON.parse(key).join(' · ')} · {row.wins} ganhos · {row.losses} perdas · {row.meanReturn.toFixed(3)}%</p>)}
+            </details>
+          </> : <p className="text-sm text-slate-400">Aguardando o registro de execuções da Testnet</p>}
+          {brokerError && <p className="text-rose-300">{brokerError}</p>}
+        </section>
+
         {/* BROKER CONNECTION PANEL (BINANCE TESTNET / LIVE) */}
         {showBrokerPanel && (
           <div className="bg-slate-900 border border-amber-500/40 rounded-3xl p-5 shadow-xl space-y-4">
@@ -1779,11 +1800,11 @@ export default function App() {
                   <label className="text-[10px] uppercase font-bold text-slate-400 block mb-1">Ambiente</label>
                   <select
                     value={brokerEnv}
-                    onChange={(e) => setBrokerEnv(e.target.value)}
+                    disabled
                     className="w-full bg-slate-950 border border-slate-700 text-white text-xs font-bold px-3 py-2.5 rounded-xl focus:outline-none focus:border-amber-400"
                   >
                     <option value="TESTNET">Binance Testnet (Sem Risco)</option>
-                    <option value="LIVE">Binance Real (Produção)</option>
+
                   </select>
                 </div>
                 <div>
@@ -1810,25 +1831,11 @@ export default function App() {
                 </div>
                 <button
                   type="submit"
-                  disabled={brokerLoading || (brokerEnv === 'LIVE' && confirmLivePhrase.trim() !== 'CONFIRMAR CONTA REAL')}
+                  disabled={brokerLoading}
                   className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs transition disabled:opacity-50"
                 >
-                  {brokerLoading ? 'Conectando...' : brokerEnv === 'LIVE' ? 'Destravar & Conectar REAL' : 'Conectar & Verificar Saldo'}
+                  {brokerLoading ? 'Conectando...' : 'Conectar & Verificar Saldo'}
                 </button>
-                {brokerEnv === 'LIVE' && (
-                  <div className="md:col-span-4 bg-rose-950/50 border border-rose-500/50 rounded-xl p-3 space-y-2">
-                    <div className="text-xs font-bold text-rose-300">
-                      🔒 MODO REAL TRAVADO POR PADRÃO: para liberar ordens com dinheiro real, digite exatamente <code className="bg-slate-950 px-1.5 py-0.5 rounded text-amber-300">CONFIRMAR CONTA REAL</code>:
-                    </div>
-                    <input
-                      type="text"
-                      value={confirmLivePhrase}
-                      onChange={(e) => setConfirmLivePhrase(e.target.value)}
-                      placeholder="Digite CONFIRMAR CONTA REAL"
-                      className="w-full md:w-80 bg-slate-950 border border-rose-500/50 text-white text-xs px-3 py-2 rounded-xl focus:outline-none focus:border-rose-400"
-                    />
-                  </div>
-                )}
               </form>
             ) : (
               <div className="space-y-3">
@@ -2591,7 +2598,7 @@ export default function App() {
               { id: 'duel', label: '⚔️ Duelo: Alpha × Ômega', icon: Zap },
               { id: 'daily', label: `📅 Ganhos Diários (${dailyBinanceStats.length}d)`, icon: BarChart3 },
               { id: 'trades', label: `Operações (${trades.length + (openPosition ? 1 : 0)})`, icon: History },
-              { id: 'binance', label: `Ordens Reais Binance (${brokerOrders.length})`, icon: Wallet },
+              { id: 'binance', label: `Fechamentos Testnet (${brokerOrders.length})`, icon: Wallet },
               { id: 'audit', label: `Auditoria & Fórmulas (${auditDecisions.length})`, icon: ShieldAlert },
               { id: 'supervisor', label: `Supervisor IA & Meta (${localAudit.readinessScore}%)`, icon: ShieldCheck },
               { id: 'lessons', label: `Diário de Aprendizado (${brain.lessonsLearned?.length || 0})`, icon: BookOpen },
@@ -2982,7 +2989,7 @@ export default function App() {
                               ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
                               : 'bg-rose-500/20 text-rose-300 border-rose-500/40'
                           }`}>
-                            {o.outcome === 'SUCESSO' ? '✅ SUCESSO (GANHOU)' : '❌ PERDEU'}
+                            {o.outcome === 'SUCESSO' ? '✅ SUCESSO (GANHOU)' : o.outcome === 'NEUTRO' ? 'EMPATE' : '❌ PERDEU'}
                           </span>
                         </td>
                         <td className={`p-3 text-right pr-5 font-mono font-bold ${
