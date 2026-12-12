@@ -24,3 +24,34 @@ export function trainDirection(rows,end) {
   }
   return {prices,hits,total,samples:split-4,next:predict(prices.length)};
 }
+
+// Recebe preços já validados por trainDirection. Só pontua previsões registradas.
+export function advanceMemory(previous,prices,end){
+  const interval=900000;
+  if(previous && end<=previous.end) return previous;
+  const state=previous ? structuredClone(previous) : {
+    model:Array.from({length:8},()=>[0,0]),samples:0,hits:0,total:0,recent:[],missed:0
+  };
+  const up=i=>Number(prices[i]>prices[i-1]);
+  const key=i=>4*up(i-3)+2*up(i-2)+up(i-1);
+  const first=end-(prices.length-1)*interval;
+  if(previous && previous.next!==null){
+    const target=(previous.end+interval-first)/interval;
+    if(target>=0 && Number.isInteger(target)){
+      const hit=Number(previous.next===Number(prices[target]>previous.close));
+      state.hits+=hit;
+      state.total++;
+      state.recent=[...state.recent,hit].slice(-100);
+    } else state.missed++;
+  }
+  for(let i=4;i<prices.length;i++){
+    if(previous && first+i*interval<=previous.end) continue;
+    state.model[key(i)][up(i)]++;
+    state.samples++;
+  }
+  const [down,rise]=state.model[key(prices.length)];
+  state.next=down===rise?null:Number(rise>down);
+  state.end=end;
+  state.close=prices.at(-1);
+  return state;
+}

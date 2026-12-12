@@ -41,6 +41,7 @@ input,select{font-size:16px}section{scroll-margin-top:14px}
 <div class="grid"><div><small>Exemplos</small><b id="samples">—</b></div><div><small>Acerto no teste</small><b id="score">—</b></div>
 <div><small>Acertos / erros</small><b id="counts">—</b></div><div><small>Próxima vela</small><b id="forecast">—</b></div></div>
 <p>O modelo aprende padrões de três variações e prevê alta ou ausência de alta. Os 20% finais ficam fora do treino de cada rodada. A previsão não envia ordens. A meta de 70% nas operações exige validação própria.</p></section>
+<section><h2>Evolução contínua · BTC</h2><p class="good" id="memory">Aguardando primeira atualização</p><p id="trend"></p><p id="savedAt"></p><p>A próxima previsão usa a memória acumulada neste navegador. Só contamos previsões salvas antes do fechamento. O teste histórico acima é separado. Deixe o app visível para acompanhar cada vela de 15 minutos.</p></section>
 <section id="events"><h2>Atividade da sessão</h2><div id="feed"></div></section>
 <section class="hero"><h1 id="account">Binance Spot Testnet</h1>
 <p id="status" role="status">Desconectado · somente saldo de teste</p>

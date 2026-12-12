@@ -1,4 +1,4 @@
-import {trainDirection} from './direction.js';
+import {trainDirection,advanceMemory} from './direction.js';
 import { createSpotLedger } from './spotCore.js';
 import { openTestnet } from './testnetSocket.js';
 import { createInitialBrain, decideAction } from './src/engine/rlAgent.js';
@@ -261,13 +261,13 @@ async function refresh(){
     client=await openTestnet(null,null,()=>{});
     const endTime=Math.floor(client.now()/interval)*interval-1;
     const rows=await client.call('klines',{symbol:'BTCUSDT',interval:'15m',limit:1000,endTime});
-    const {prices,samples,hits,total,next}=trainDirection(rows,endTime);
+    const {prices,samples,hits,total}=trainDirection(rows,endTime);
     plot(prices);
     el('stamp').textContent='Último fechamento · '+new Date(endTime+1).toLocaleString('pt-BR');
     el('samples').textContent=samples;
     el('counts').textContent=hits+' / '+(total-hits);
     el('score').textContent=total?(100*hits/total).toFixed(1)+'%':'Sem previsões';
-    el('forecast').textContent=next===null?'Indefinida':next?'Alta':'Sem alta';
+    await updateMemory(prices,endTime,client.now);
     el('training').textContent=prices.length+' velas · '+total+' previsões avaliadas · '+(prices.length-4-samples-total)+' abstenções';
     log('Treino concluído · '+samples+' exemplos · '+hits+' acertos em '+total+' previsões');
     delay=Math.max(5000,endTime+interval+3000-client.now());
@@ -284,3 +284,38 @@ async function refresh(){
 el('retry').onclick=refresh;
 document.addEventListener('visibilitychange',()=>{if(!document.hidden) refresh();});
 refresh();
+
+function showMemory(state){
+  if(!state) return;
+  const rate=list=>(100*list.reduce((a,b)=>a+b,0)/list.length).toFixed(1)+'%';
+  const trend=state.recent.length===100 ?
+    'Últimas 50 · '+rate(state.recent.slice(50))+' | 50 anteriores · '+rate(state.recent.slice(0,50)) :
+    'Comparação em dois grupos de 50 · '+state.total+'/100';
+  el('memory').textContent=state.samples+' exemplos acumulados · '+state.hits+' acertos · '+
+    (state.total-state.hits)+' erros · '+state.missed+' sem confirmação';
+  el('trend').textContent=trend;
+  el('savedAt').textContent='Última vela salva · '+new Date(state.end+1).toLocaleString('pt-BR');
+}
+function readMemory(){
+  return JSON.parse(localStorage.getItem('alphabot_direction_btc_15m_v1'));
+}
+async function updateMemory(prices,end,now){
+  el('forecast').textContent='—';
+  try{
+    await navigator.locks.request('alphabot_direction_btc_15m_v1',()=>{
+      if(now()>=end+interval) { log("Vela já fechada · aguardando atualização"); return; }
+      const old=readMemory();
+      const state=advanceMemory(old,prices,end);
+      if(state!==old){
+        localStorage.setItem('alphabot_direction_btc_15m_v1',JSON.stringify(state));
+        if(old && state.total>old.total) log(state.hits>old.hits?'Previsão anterior correta':'Previsão anterior incorreta');
+        log('Memória atualizada · '+(state.samples-(old?.samples??0))+' exemplos novos');
+      }
+      showMemory(state);
+      if(state.end===end) el('forecast').textContent=state.next===null?'Indefinida':state.next?'Alta':'Sem alta';
+    });
+  }catch{
+    log('Memória indisponível · confira o armazenamento do navegador');
+  }
+}
+try{showMemory(readMemory());}catch{log('Memória local indisponível');}
