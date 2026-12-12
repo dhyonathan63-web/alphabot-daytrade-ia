@@ -1,3 +1,4 @@
+import { startTraining } from './backgroundTraining.js';
 import { mobileSnapshot, startMonitor } from './monitor.js';
 import { TESTNET, createLedger } from './spotLedger.js';
 import http from 'node:http';
@@ -1488,7 +1489,9 @@ if (brokerConfig.apiKey && brokerConfig.apiSecret) {
 
 const monitorPort = Number(process.env.ALPHABOT_MONITOR_PORT || (process.argv.includes('--monitor') ? 3000 : 0));
 if (monitorPort) {
+  const training = startTraining(path.join(DATA_DIR, 'research'));
   startMonitor(() => mobileSnapshot({
+    training: training(),
     connected: brokerConfig.connected, emergencyStopped,
     ledger: brokerConfig.connected ? accountLedger().snapshot() : null,
     worker: readWorker(), heartbeat: monitorHeartbeat,

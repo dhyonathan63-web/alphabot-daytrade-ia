@@ -26,3 +26,30 @@ test('monitor permite somente leitura das duas rotas', async t => {
   assert.equal((await fetch(url+'/api/broker/account')).status,404);
   assert.equal((await fetch(url+'/api/broker/order',{method:'POST'})).status,405);
 });
+
+test('treino usa velas fechadas e retoma do disco sem reaprender a mesma janela', async () => {
+  const {trainClosedWindow} = await import('./backgroundTraining.js');
+  const {mkdtempSync, readFileSync} = await import('node:fs');
+  const {tmpdir} = await import('node:os');
+  const {join} = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(),'alphabot-'));
+  const step = 900000;
+  const rows = Array.from({length:500},(_,i) => {
+    const open = 100+4*Math.sin(i/8);
+    return [i*step,open,open+1,open-1,open+.4*Math.cos(i/5),100+i%8,(i+1)*step-1];
+  });
+  const request = async () => Response.json(rows);
+  const first = await trainClosedWindow(dir,request,500*step);
+  assert.equal(first.cycles,1);
+  const same = await trainClosedWindow(dir,()=>assert.fail('janela repetida'),500*step+123);
+  assert.deepEqual(same,first);
+  const file = join(dir,'btc-15m-shadow.json');
+  const saved = readFileSync(file,'utf8');
+  await assert.rejects(trainClosedWindow(dir,request,501*step),/inconsistentes/);
+  assert.equal(readFileSync(file,'utf8'),saved);
+  rows.shift();
+  rows.push([500*step,100,101,99,100,50,501*step-1]);
+  const next = await trainClosedWindow(dir,request,501*step);
+  assert.equal(next.cycles,2);
+  assert.ok(next.examples-first.examples <= 1);
+});

@@ -1,7 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs';
 
-export function mobileSnapshot({ connected, emergencyStopped, ledger, heartbeat, worker }) {
+export function mobileSnapshot({ connected, emergencyStopped, ledger, heartbeat, worker, training }) {
   const closed = ledger?.closed ?? [];
   const recent = closed.slice(-40);
   const wins = rows => rows.filter(row => row.pnlUsd > 0).length;
@@ -10,7 +10,7 @@ export function mobileSnapshot({ connected, emergencyStopped, ledger, heartbeat,
   const previous = recent.slice(-40, -20);
   const position = ledger?.position;
   return {
-    time: Date.now(), connected, emergencyStopped,
+    time: Date.now(), connected, emergencyStopped, training,
     robot: heartbeat && Date.now() - heartbeat.at < 30000 ? heartbeat : null,
     worker: worker && {
       heartbeat: worker.heartbeat, error: Boolean(worker.error),

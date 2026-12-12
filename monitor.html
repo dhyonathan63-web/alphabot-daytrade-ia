@@ -27,7 +27,9 @@ canvas[hidden]{display:none}canvas{display:block;width:100%;height:104px;margin-
 <div class="grid"><div><small>Taxa de acerto</small><b id="rate">—</b></div><div><small>Operações fechadas</small><b id="total">—</b></div></div>
 <p id="trend"></p></section>
 <section><h2>Aprendizado</h2><div class="grid"><div><small>Resultados aprendidos</small><b id="learned">—</b></div><div><small>Estados estudados</small><b id="states">—</b></div></div>
-<p id="training"></p><p id="worker"></p><div id="windows"></div></section>
+<p id="training"></p></section>
+<section><h2>Treino em segundo plano · BTC/USDT</h2>
+<div id="progress"></div><p id="cycle"></p><p id="worker"></p><div id="windows"></div></section>
 <section><h2>Últimos fechamentos</h2><div id="trades"></div></section>
 <footer><small>Somente leitura · saldo fictício · atualização a cada 3 s</small></footer>
 </main>
@@ -85,6 +87,17 @@ function render(data){
   el('trend').textContent = data.change == null ? 'A comparação começa após 40 fechamentos.' :
     'Acerto nas últimas 20 operações em relação às 20 anteriores: '+(data.change>0?'+':'')+number(data.change*100)+' p.p.';
   el('training').textContent = !robot?'Treino local sem sinal':robot.training?robot.progress || 'Aguardando treino':'Treino local pausado';
+  el('progress').replaceChildren();
+  const summary = data.training?.summary;
+  el('cycle').textContent = data.training?.message || 'Sem sinal do treino';
+  if(summary){
+    row('progress','Última vela fechada',new Date(summary.end).toLocaleString('pt-BR'));
+    row('progress','Ciclos concluídos',summary.cycles);
+    row('progress','Exemplos simulados',summary.examples);
+    row('progress','Estados estudados',summary.states);
+    const validation = summary.validation;
+    row('progress','Simulação histórica',validation.tradesCount ? validation.wins+' acertos em '+validation.tradesCount : 'Sem operações');
+  }
   const worker = data.worker;
   el('worker').textContent = 'Colab → PC · '+(!worker?'Sem sincronização confirmada':worker.error?'Erro no observador':
     data.time-Date.parse(worker.heartbeat)>240000?'Atualização atrasada':'Observador ativo');
@@ -110,7 +123,7 @@ async function update(){
     el('sync').textContent='Monitor offline · dados desatualizados';
     el('status').replaceChildren();
     el('position').textContent='Conexão interrompida';
-    el('training').textContent=el('worker').textContent='Sem sinal';
+    el('training').textContent=el('worker').textContent=el('cycle').textContent='Sem sinal';
   }finally{busy=false}
 }
 el('refresh').onclick=update;
