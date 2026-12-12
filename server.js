@@ -1,3 +1,4 @@
+import { mobileSnapshot, startMonitor } from './monitor.js';
 import { TESTNET, createLedger } from './spotLedger.js';
 import http from 'node:http';
 import crypto from 'node:crypto';
@@ -444,6 +445,12 @@ async function callGroqSmart(apiKey, messages, maxTokens = 900, temperature = 0.
   return { ok: false, error: lastError };
 }
 
+let monitorHeartbeat = null;
+function readWorker() {
+  const file = path.join(DATA_DIR, 'shadow_v6', 'status.json');
+  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+}
+
 const server = http.createServer(async (req, res) => {
   const reply = (status, payload) => sendJson(res, status, payload, req);
   if (req.method === 'POST' && req.headers.origin && !ALLOWED_ORIGINS.has(req.headers.origin) &&
@@ -455,9 +462,18 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    if (req.method === 'POST' && req.url === '/api/arena/heartbeat') {
+      const body = await readBody(req);
+      monitorHeartbeat = {
+        at: Date.now(), running: body.running === true, trading: body.trading === true,
+        training: body.training === true, feed: body.feed === 'CONNECTED',
+        symbol: String(body.symbol).slice(0, 16), price: Number(body.price) || null,
+        progress: String(body.progress || '').slice(0, 160),
+      };
+      return reply(200, {ok:true});
+    }
     if (req.method === 'GET' && req.url === '/api/arena/v6') {
-      const file = path.join(DATA_DIR, 'shadow_v6', 'status.json');
-      const worker = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+      const worker = readWorker();
       return reply(200, { worker, fresh: !!worker && Date.now() - Date.parse(worker.heartbeat) < 240000,
         evolution: autoEvoState.lastOutcome });
     }
@@ -1470,6 +1486,15 @@ if (brokerConfig.apiKey && brokerConfig.apiSecret) {
   }
 }
 
-server.listen(PORT, () => {
+const monitorPort = Number(process.env.ALPHABOT_MONITOR_PORT || (process.argv.includes('--monitor') ? 3000 : 0));
+if (monitorPort) {
+  startMonitor(() => mobileSnapshot({
+    connected: brokerConfig.connected, emergencyStopped,
+    ledger: brokerConfig.connected ? accountLedger().snapshot() : null,
+    worker: readWorker(), heartbeat: monitorHeartbeat,
+  }), monitorPort);
+}
+
+server.listen(PORT, monitorPort ? '127.0.0.1' : undefined, () => {
   console.log(`AlphaBot Broker Bridge rodando em http://localhost:${server.address().port} (Auto-Evolução ativa: a cada 6h, Paper/Testnet ONLY)`);
 });

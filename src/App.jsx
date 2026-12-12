@@ -1563,6 +1563,22 @@ export default function App() {
     }
   };
 
+  const telemetry = useRef(null);
+  useEffect(() => {
+    telemetry.current = { running: botRunning, trading: brokerConnected && executeOnBroker,
+      training: continuousTrain, feed: wsStatus, symbol, price: currentPrice, progress: continuousStatus };
+  }, [botRunning, brokerConnected, executeOnBroker, continuousTrain, wsStatus, symbol, currentPrice, continuousStatus]);
+
+  useEffect(() => {
+    const publish = () => fetch(apiUrl('/api/arena/heartbeat'), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(telemetry.current), signal: AbortSignal.timeout(4000),
+    }).catch(() => {});
+    publish();
+    const timer = setInterval(publish, 5000);
+    return () => clearInterval(timer);
+  }, [apiUrl]);
+
   const formatUSD = (v) =>
     Number(v || 0).toLocaleString('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 });
 

@@ -26,3 +26,11 @@ O teste prospectivo considera duas janelas de 30 dias, posição única de 10% d
 - python colab/test_shadow_v6.py passou em dois testes com NumPy, pandas e PyTorch 2.9.1 CPU. Pesos de teste, sem treino Colab.
 - npm run build e npm run lint concluíram com avisos. Chromium confirmou o painel em Paper com o feed indisponível.
 - Acesso à Testnet e ao feed público bloqueado pelo proxy na nuvem. Sem validação de ordens externas, sincronização real, instalação Windows ou meta de desempenho.
+
+## Monitor do celular
+
+Inicie a ponte com `node --use-env-proxy server.js --monitor` e o painel com `npm run dev -- --host 127.0.0.1 --port 5174 --strictPort`. Mantenha o painel principal aberto no computador para gerar decisões e treinar. O monitor não inicia operações. Após 30 segundos sem sinal do painel ele indica a interrupção.
+
+No Codex Cloud, configure uma prévia HTTP privada na porta 3000 e abra o endereço autenticado no celular. A porta 3000 exibe somente o monitor e o resumo de dados Testnet. A autenticação é fornecida pela prévia da nuvem. Em rede local, qualquer dispositivo que alcançar essa porta pode ler o resumo. Use apenas rede privada confiável. Com o monitor ativo a ponte de ordens escuta somente em 127.0.0.1.
+
+O gráfico soma os resultados dos últimos 40 fechamentos a partir de zero. O total líquido cobre todo o registro da chave conectada. A variação de acertos compara dois blocos consecutivos de 20 posições encerradas e é descritiva. A avaliação prospectiva usa as janelas independentes do observador.

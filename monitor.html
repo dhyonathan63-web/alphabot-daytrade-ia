@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#091222">
+<title>AlphaBot · Monitor Testnet</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#091222;color:#eff5ff;font:15px system-ui;font-variant-numeric:tabular-nums}
+main{max-width:620px;margin:auto;padding:24px 16px 48px}
+header,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{font-size:21px;font-weight:750;letter-spacing:-.8px}header span{color:#55e4cb}
+button{border:1px solid #36516d;background:#152942;color:#fff;padding:12px 15px;border-radius:14px;font:inherit;font-size:14px}
+section{background:#111f34;border:1px solid #233650;padding:18px;border-radius:20px;margin-top:14px}
+.hero{background:linear-gradient(135deg,#16354a,#101e36);border-color:#285069}
+h1{font-size:31px;letter-spacing:-1px;margin:5px 0 16px;overflow-wrap:anywhere}h2{font-size:17px;margin:0 0 14px}
+small,p{color:#aebfd6;font-size:13px;line-height:1.55}p{margin:8px 0 0;overflow-wrap:anywhere}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.grid b{display:block;font-size:21px;margin:3px 0}
+.row{padding:11px 0;border-top:1px solid #273951}.row b{text-align:right}.good{color:#5ee8c1}.warn{color:#ffc578}.loss{color:#ff8b9e}
+canvas[hidden]{display:none}canvas{display:block;width:100%;height:104px;margin-bottom:15px}footer{margin:18px 0;text-align:center}
+</style>
+<main>
+<header><div>Alpha<span>Bot</span> · Arena V6</div><button id="refresh">Atualizar</button></header>
+<p id="sync" role="status">Conectando ao monitor…</p>
+<section><h2>Binance Spot Testnet</h2><div id="status"></div><p id="position"></p></section>
+<section class="hero"><small>Resultado líquido realizado · USDT</small><h1 id="net">—</h1>
+<canvas hidden id="plot" aria-label="Resultado acumulado das últimas operações em USDT"></canvas>
+<div class="grid"><div><small>Taxa de acerto</small><b id="rate">—</b></div><div><small>Operações fechadas</small><b id="total">—</b></div></div>
+<p id="trend"></p></section>
+<section><h2>Aprendizado</h2><div class="grid"><div><small>Resultados aprendidos</small><b id="learned">—</b></div><div><small>Estados estudados</small><b id="states">—</b></div></div>
+<p id="training"></p><p id="worker"></p><div id="windows"></div></section>
+<section><h2>Últimos fechamentos</h2><div id="trades"></div></section>
+<footer><small>Somente leitura · saldo fictício · atualização a cada 3 s</small></footer>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const number = value => value.toLocaleString('pt-BR',{maximumFractionDigits:4});
+const clock = value => new Date(value).toLocaleTimeString('pt-BR');
+function row(parent,label,value,style=''){
+  const line = document.createElement('div');
+  line.className = 'row';
+  const title = document.createElement('small');
+  title.textContent = label;
+  const result = document.createElement('b');
+  result.textContent = value;
+  result.className = style;
+  line.append(title,result);
+  el(parent).append(line);
+}
+function chart(trades){
+  const canvas = el('plot');
+  canvas.hidden = !trades.length;
+  if (!trades.length) return;
+  const values = [0];
+  for (const trade of trades) values.push(values.at(-1)+trade.pnlUsd);
+  const low = Math.min(...values), high = Math.max(...values);
+  canvas.width = canvas.clientWidth * 2;
+  canvas.height = 208;
+  const ctx = canvas.getContext('2d');
+  const y = value => 188 - (value-low)*168/(high-low || 1);
+  ctx.fillStyle='#59738a';
+  ctx.fillRect(0,y(0),canvas.width,2);
+  ctx.strokeStyle=values.at(-1)>=0?'#5ee8c1':'#ff8b9e';
+  ctx.lineWidth=5;
+  values.forEach((v,i)=>ctx.lineTo(i*canvas.width/trades.length,y(v)));
+  ctx.stroke();
+}
+function render(data){
+  const robot = data.robot;
+  for(const id of ['status','trades','windows']) el(id).replaceChildren();
+  row('status','Conta',data.connected?'Conectada':'Desconectada',data.connected?'good':'warn');
+  const running = robot?.running && robot.feed && robot.trading && data.connected;
+  row('status','Robô',data.emergencyStopped?'Parada de emergência':!robot?'Sem sinal do computador':
+    !robot.running?'Pausado':!robot.feed?'Sem cotações':running?'Testnet ativa':'Simulação local',
+    running && !data.emergencyStopped?'good':'warn');
+  if(robot?.feed && robot.price) row('status',robot.symbol,number(robot.price)+' USDT');
+  const pos = data.position;
+  el('position').textContent = data.pending ? 'Ordem pendente · '+data.pending :
+    pos ? pos.symbol+' · '+number(pos.qty)+' a '+number(pos.price)+' USDT' :
+    data.connected?'Sem posição aberta no registro':'Aguardando conexão com a Testnet';
+  for(const id of ['total','learned','states']) el(id).textContent = data.connected ? data[id] : '—';
+  el('net').textContent = data.connected ? number(data.net) : '—';
+  el('net').className = data.net < 0 ? 'loss':'good';
+  el('rate').textContent = data.rate == null ? '—' : number(data.rate*100)+'%';
+  chart(data.trades);
+  el('trend').textContent = data.change == null ? 'A comparação começa após 40 fechamentos.' :
+    'Acerto nas últimas 20 operações em relação às 20 anteriores: '+(data.change>0?'+':'')+number(data.change*100)+' p.p.';
+  el('training').textContent = !robot?'Treino local sem sinal':robot.training?robot.progress || 'Aguardando treino':'Treino local pausado';
+  const worker = data.worker;
+  el('worker').textContent = 'Colab → PC · '+(!worker?'Sem sincronização confirmada':worker.error?'Erro no observador':
+    data.time-Date.parse(worker.heartbeat)>240000?'Atualização atrasada':'Observador ativo');
+  worker?.windows?.forEach((w,i)=>row('windows','Janela '+(i+1),w.wins+' acertos em '+w.trades));
+  if(!data.trades.length) el('trades').textContent = data.connected?'Aguardando fechamentos confirmados':'Histórico indisponível';
+  for(const trade of data.trades.slice(-10).reverse()){
+    row('trades',trade.symbol+' · '+new Date(trade.timeRaw).toLocaleString('pt-BR'),number(trade.pnlUsd)+' USDT',trade.pnlUsd<0?'loss':'good');
+  }
+}
+let busy=false;
+async function update(){
+  if(busy) return;
+  busy=true;
+  try{
+    const response = await fetch('/status',{cache:'no-store',signal:AbortSignal.timeout(6000)});
+    if(!response.ok) throw Error();
+    const data=await response.json();
+    render(data);
+    el('sync').className='good';
+    el('sync').textContent='Monitor atualizado às '+clock(data.time);
+  }catch{
+    el('sync').className='warn';
+    el('sync').textContent='Monitor offline · dados desatualizados';
+    el('status').replaceChildren();
+    el('position').textContent='Conexão interrompida';
+    el('training').textContent=el('worker').textContent='Sem sinal';
+  }finally{busy=false}
+}
+el('refresh').onclick=update;
+document.addEventListener('visibilitychange',()=>{if(!document.hidden) update()});
+setInterval(()=>{if(!document.hidden) update()},3000);
+update();
+</script>
+</html>
