@@ -37,6 +37,7 @@ button:disabled{opacity:.55}button{font-size:14px;font-weight:650}
 </div><div id="interactive" hidden>
 <nav id="assets" aria-label="Par de mercado">
 <button aria-pressed="true">BTC</button><button aria-pressed="false">ETH</button><button aria-pressed="false">SOL</button></nav>
+<section><small>Preço de mercado · consulta a cada 10 s</small><p id="ticker" class="good">Consultando…</p></section>
 <section class="hero"><small id="source">BTC/USDT · 15 minutos</small><h1 id="price">BTC / USDT</h1>
 <canvas id="chart" width="640" height="200" aria-label="Últimas 96 velas"></canvas>
 <small id="date">Aguardando histórico</small>
@@ -46,7 +47,7 @@ button:disabled{opacity:.55}button{font-size:14px;font-weight:650}
 <section><h2>Teste histórico · 150 velas</h2><div class="grid"><div><small>Acerto</small><b id="rate">—</b></div><div><small>Retorno simulado</small><b id="result">—</b></div></div>
 <p id="count"></p><p>Saldo inicial de 1.000 USDT fictícios. Este teste histórico não comprova desempenho futuro.</p></section>
 <section><h2>Fechamentos simulados</h2><div id="trades">Aguardando simulação</div></section>
-<button hidden id="install">Instalar AlphaBot</button><footer><small>Treino no aparelho enquanto a página estiver ativa. Consulta a cada minuto e aprende com novas velas fechadas. Sem envio de ordens ou conexão à conta.</small></footer>
+<button hidden id="install">Instalar AlphaBot</button><footer><small>Treino no aparelho enquanto a página estiver ativa. Consulta o histórico a cada minuto e aprende com novas velas fechadas. Sem envio de ordens ou conexão à conta.</small></footer>
 </div></main><script>${output[0].code.replaceAll('</script','<\\/script')}</script></html>`;
 if (web) {
   await cp('mobile-web', 'dist/mobile', {recursive:true});

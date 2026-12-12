@@ -12,10 +12,9 @@ function restore() {
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey()));
     if(saved?.brain?.qTable && saved.metrics && saved.prices?.length && Array.isArray(saved.trades)) checkpoint = saved;
-} catch {
-  get('storage').textContent = 'Memória disponível apenas nesta sessão.';
-}
-
+  } catch {
+    get('storage').textContent = 'Memória disponível apenas nesta sessão.';
+  }
 }
 
 function show(data, demo = false) {
@@ -66,6 +65,61 @@ function demo() {
   get('status').textContent='Demonstração concluída com 500 velas artificiais.';
 }
 
+const endpoints = ['https://api.binance.com', 'https://data-api.binance.vision'];
+async function marketData(path, parse) {
+  for (const host of endpoints) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4000);
+    try {
+      const response = await fetch(host + '/api/v3/' + path, {
+        signal:controller.signal, credentials:'omit', cache:'no-store'
+      });
+      if ([418, 429].includes(response.status)) break;
+      if (response.ok) return parse(await response.json());
+    } catch {
+      // A resposta precisa passar pela validação antes de ser usada.
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  throw Error('Mercado indisponível');
+}
+
+let quoteRequest = 0;
+let loadingQuote = false;
+async function quote(force = false) {
+  if (loadingQuote && !force) return;
+  loadingQuote = true;
+  const request = ++quoteRequest;
+  const pair = asset + 'USDT';
+  if (force) get('ticker').textContent = 'Consultando ' + asset + '/USDT…';
+  try {
+    const price = await marketData('ticker/price?symbol=' + pair, data => {
+      const value = Number(data.price);
+      if (data.symbol !== pair || !Number.isFinite(value) || value <= 0) throw Error();
+      return value;
+    });
+    if (request === quoteRequest) {
+      get('ticker').textContent = asset + '/USDT · ' + format(price) + ' USDT · ' + new Date().toLocaleTimeString('pt-BR');
+    }
+  } catch {
+    if (request === quoteRequest) get('ticker').textContent = asset + '/USDT · Cotação indisponível';
+  } finally {
+    if (request === quoteRequest) loadingQuote = false;
+  }
+}
+
+function closedCandles(rows, end) {
+    if(rows.length!==500) throw Error();
+    return rows.map(([time,o,h,l,c,v,closeTime],i)=>{
+      const [open,high,low,close,volume]=[o,h,l,c,v].map(Number);
+      if(time!==end-(500-i)*step || closeTime!==time+step-1 ||
+        ![open,high,low,close,volume].every(Number.isFinite) || low<=0 || volume<0 ||
+        low>Math.min(open,close) || high<Math.max(open,close)) throw Error();
+      return {time,open,high,low,close,volume,timeLabel:new Date(time+step).toLocaleTimeString('pt-BR')};
+    });
+}
+
 async function update(){
   if(busy) return;
   busy=true;
@@ -74,18 +128,8 @@ async function update(){
   get('status').textContent='Consultando a Binance…';
   try{
     const end=Math.floor(Date.now()/step)*step;
-    const response=await fetch('https://api.binance.com/api/v3/klines?symbol='+asset+'USDT&interval=15m&limit=500&endTime='+(end-1),
-      {signal:AbortSignal.timeout(9000),credentials:'omit'});
-    if(!response.ok) throw Error();
-    const rows=await response.json();
-    if(rows.length!==500) throw Error();
-    const candles=rows.map(([time,o,h,l,c,v,closeTime],i)=>{
-      const [open,high,low,close,volume]=[o,h,l,c,v].map(Number);
-      if(time!==end-(500-i)*step || closeTime!==time+step-1 ||
-        ![open,high,low,close,volume].every(Number.isFinite) || low<=0 || volume<0 ||
-        low>Math.min(open,close) || high<Math.max(open,close)) throw Error();
-      return {time,open,high,low,close,volume,timeLabel:new Date(time+step).toLocaleTimeString('pt-BR')};
-    });
+    const path = 'klines?symbol=' + asset + 'USDT&interval=15m&limit=500&endTime=' + (end-1);
+    const candles = await marketData(path, rows => closedCandles(rows, end));
     if(!checkpoint || end>checkpoint.end){
       checkpoint=train(candles,end,checkpoint);
       try{
@@ -99,7 +143,7 @@ async function update(){
     get('status').textContent='Histórico verificado · '+new Date().toLocaleTimeString('pt-BR');
   }catch{
     if(checkpoint) show(checkpoint);
-    get('status').textContent='Sem atualização da Binance. '+(checkpoint?'Exibindo o último treino salvo.':'Toque em Demonstração para testar sem internet.');
+    get('status').textContent='Sem atualização da Binance. '+(checkpoint?'Exibindo o último treino salvo.':'Exibindo uma simulação com dados artificiais.');
   }finally{
     busy=false;
     for(const button of get('assets').children) button.disabled=false;
@@ -110,6 +154,7 @@ for(const button of get('assets').children){
   button.onclick=()=>{
     if(busy) return;
     asset=button.textContent;
+    quote(true);
     for(const item of get('assets').children) item.setAttribute('aria-pressed',String(item===button));
     restore();
     if(checkpoint) show(checkpoint);
@@ -129,11 +174,16 @@ if(document.querySelector('link[rel="manifest"]') && 'serviceWorker' in navigato
   });
 }
 restore();
-get('refresh').onclick=update;
+get('refresh').onclick=()=>{ quote(true); update(); };
 get('demo').onclick=demo;
 if(checkpoint) show(checkpoint);
 else demo();
 get('preview').hidden=true;
 get('interactive').hidden=false;
+quote(true);
+setInterval(()=>{if(!document.hidden) quote()},10000);
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden){ quote(true); update(); }
+});
 update();
 setInterval(()=>{if(!document.hidden) update()},60000);
