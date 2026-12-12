@@ -7,7 +7,7 @@ const css=(await readFile('monitor.html','utf8')).split('<style>')[1].split('</s
 const html=`<!doctype html><html lang="pt-BR"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; manifest-src 'self'; worker-src 'self'; img-src 'self'; connect-src 'self' wss://ws-api.testnet.binance.vision; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; manifest-src 'self'; worker-src 'self'; img-src 'self'; connect-src 'self' https://raw.githubusercontent.com/dhyonathan63-web/alphabot-daytrade-ia/ab-learning/status.json wss://ws-api.testnet.binance.vision; form-action 'none'; base-uri 'none'">
 <meta name="theme-color" content="#091222">
 <link rel="manifest" href="./manifest.webmanifest"><link rel="apple-touch-icon" href="./icon-192.png">
 <title>AlphaBot · Binance Spot Testnet</title>
@@ -30,6 +30,7 @@ input,select{font-size:16px}section{scroll-margin-top:14px}
 <main><header><div>Alpha<span>Bot</span></div><small>ARENA PRO V6</small><button id="install">↓ Instalar</button></header>
 <p hidden id="help">No Chrome para Android, abra ⋮ e escolha “Adicionar à tela inicial” ou “Instalar aplicativo”. No Safari, toque em Compartilhar e depois em “Adicionar à Tela de Início”.</p>
 <nav><a href="#market">Mercado</a><a href="#lab">Treino</a><a href="#account">Conta</a><a href="#events">Atividade</a></nav>
+<section><h2>Treino na nuvem · BTC / USDT</h2><p id="cloud">Consultando última execução…</p><p id="idea"></p><p>Agendado a cada 15 minutos, sujeito a atrasos. Memória separada do celular. Apenas análise, sem ordens.</p></section>
 <section class="hero" id="market">
 <div class="row"><strong>BTC / USDT</strong><small class="tag">TESTNET · 15 MIN</small></div>
 <div class="row"><b id="quote">—</b><b id="change"></b></div>

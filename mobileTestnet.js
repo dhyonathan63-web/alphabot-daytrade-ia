@@ -319,3 +319,30 @@ async function updateMemory(prices,end,now){
   }
 }
 try{showMemory(readMemory());}catch{log('Memória local indisponível');}
+
+async function cloudStatus(){
+  if(document.hidden) return;
+  try{
+    const response=await fetch('https://raw.githubusercontent.com/dhyonathan63-web/alphabot-daytrade-ia/ab-learning/status.json',{cache:'no-store',credentials:'omit',signal:AbortSignal.timeout(12000)});
+    if(!response.ok) throw Error();
+    const {testnet,market}=await response.json();
+    const state=testnet.updated?testnet:market;
+    if(!state.updated) throw Error();
+    const source=testnet.updated?'Testnet':'Mercado público Binance · Testnet indisponível';
+    const stale=Date.now()-state.end>3600000;
+    el('cloud').textContent=source+' · '+new Date(state.updated).toLocaleString('pt-BR')+
+      ' · '+state.samples+' exemplos · '+state.hits+' acertos em '+state.total+' previsões'+(stale?' · Dados atrasados':'');
+    const sum=a=>a.reduce((x,y)=>x+y,0);
+    el('idea').textContent=stale?'Verificar atrasos na coleta antes de avaliar o modelo.':
+      state.total<100?'Próximo passo • reunir 100 previsões confirmadas para comparar dois períodos de 50.':
+      sum(state.recent.slice(50))<sum(state.recent.slice(0,50))?
+      'O acerto caiu nas últimas 50 previsões. Vale investigar os erros em períodos de alta volatilidade.':
+      'Próximo teste • comparar o modelo com a estratégia de repetir a direção da última vela.';
+  }catch{
+    el('cloud').textContent='Sem atualização confirmada na nuvem.';
+    el('idea').textContent='Verificar a coleta antes de avaliar o desempenho.';
+  }
+}
+cloudStatus();
+setInterval(cloudStatus,300000);
+document.addEventListener('visibilitychange',cloudStatus);
