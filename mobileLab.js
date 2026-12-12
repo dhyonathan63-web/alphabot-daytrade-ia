@@ -1,19 +1,26 @@
 import {train, simulateDemo} from './mobileSimulation.js';
 const get = id => document.getElementById(id);
 const format = value => value.toLocaleString('pt-BR', { maximumFractionDigits: 2 });
-const key = 'alphabot_mobile_btc_v1';
+let asset = 'BTC';
+const storageKey = () => 'alphabot_mobile_' + asset.toLowerCase() + '_v1';
 const step = 900000;
 let checkpoint;
 let busy = false;
-try {
-  checkpoint = JSON.parse(localStorage.getItem(key));
+function restore() {
+  checkpoint = null;
+  get('storage').textContent = '';
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey()));
+    if(saved?.brain?.qTable && saved.metrics && saved.prices?.length && Array.isArray(saved.trades)) checkpoint = saved;
 } catch {
   get('storage').textContent = 'Memória disponível apenas nesta sessão.';
 }
 
+}
+
 function show(data, demo = false) {
   const {brain, metrics, prices, trades} = data;
-  get('source').textContent = demo ? 'Demonstração · preços artificiais' : 'BTC/USDT · Binance · histórico público de 15 min';
+  get('source').textContent = demo ? 'Demonstração · preços artificiais' : asset + '/USDT · Binance · 15 min';
   get('price').textContent = format(prices.at(-1)) + ' USDT';
   get('date').textContent = demo ? 'Simulação sem filtro de regime · memória separada' :
     'Último fechamento · ' + new Date(data.end).toLocaleString('pt-BR');
@@ -62,11 +69,12 @@ function demo() {
 async function update(){
   if(busy) return;
   busy=true;
+  for(const button of get('assets').children) button.disabled=true;
   get('refresh').disabled=get('demo').disabled=true;
   get('status').textContent='Consultando a Binance…';
   try{
     const end=Math.floor(Date.now()/step)*step;
-    const response=await fetch('https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=15m&limit=500&endTime='+(end-1),
+    const response=await fetch('https://api.binance.com/api/v3/klines?symbol='+asset+'USDT&interval=15m&limit=500&endTime='+(end-1),
       {signal:AbortSignal.timeout(9000),credentials:'omit'});
     if(!response.ok) throw Error();
     const rows=await response.json();
@@ -81,7 +89,7 @@ async function update(){
     if(!checkpoint || end>checkpoint.end){
       checkpoint=train(candles,end,checkpoint);
       try{
-        localStorage.setItem(key,JSON.stringify(checkpoint));
+        localStorage.setItem(storageKey(),JSON.stringify(checkpoint));
         get('storage').textContent='Progresso salvo neste navegador.';
       }catch{
         get('storage').textContent='Progresso disponível apenas nesta sessão.';
@@ -94,9 +102,33 @@ async function update(){
     get('status').textContent='Sem atualização da Binance. '+(checkpoint?'Exibindo o último treino salvo.':'Toque em Demonstração para testar sem internet.');
   }finally{
     busy=false;
+    for(const button of get('assets').children) button.disabled=false;
     get('refresh').disabled=get('demo').disabled=false;
   }
 }
+for(const button of get('assets').children){
+  button.onclick=()=>{
+    if(busy) return;
+    asset=button.textContent;
+    for(const item of get('assets').children) item.setAttribute('aria-pressed',String(item===button));
+    restore();
+    if(checkpoint) show(checkpoint);
+    else demo();
+    update();
+  };
+}
+if(document.querySelector('link[rel="manifest"]') && 'serviceWorker' in navigator){
+  navigator.serviceWorker.register('./sw.js').catch(()=>{});
+  window.addEventListener('beforeinstallprompt', event=>{
+    event.preventDefault();
+    get('install').hidden=false;
+    get('install').onclick=async ()=>{
+      await event.prompt();
+      get('install').hidden=true;
+    };
+  });
+}
+restore();
 get('refresh').onclick=update;
 get('demo').onclick=demo;
 if(checkpoint) show(checkpoint);

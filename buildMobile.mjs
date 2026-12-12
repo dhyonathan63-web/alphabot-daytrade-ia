@@ -1,6 +1,7 @@
 import { simulateDemo } from './mobileSimulation.js';
 import { rolldown } from 'rolldown';
-import { readFile, writeFile } from 'node:fs/promises';
+import { cp, readFile, writeFile, mkdir } from 'node:fs/promises';
+const web = process.argv.includes('--web');
 const bundle = await rolldown({input:'mobileLab.js'});
 const {output} = await bundle.generate({format:'iife'});
 await bundle.close();
@@ -13,9 +14,12 @@ const points = prices.map((price,index) =>
 const html = `<!doctype html><html lang="pt-BR"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#091222">
+${web ? '<link rel="manifest" href="./manifest.webmanifest"><link rel="apple-touch-icon" href="./icon-192.png">' : ''}
 <title>AlphaBot · Laboratório móvel</title><style>${styles}
 button:disabled{opacity:.55}button{font-size:14px;font-weight:650}
-#refresh{background:#55e4cb;color:#092135}canvas{height:auto}
+#refresh{background:#55e4cb;color:#092135}canvas{height:auto}#assets{display:flex;gap:8px;margin:20px 0 0}
+#assets button{flex:1;padding:11px 0}#assets [aria-pressed=true]{background:#193e45;border-color:#55e4cb;color:#77f2d4}
+#install{width:100%;margin-top:18px}
 </style><main>
 <header><div>Alpha<span>Bot</span> · Mobile</div><small>SIMULAÇÃO</small></header>
 <div id="preview">
@@ -31,6 +35,8 @@ button:disabled{opacity:.55}button{font-size:14px;font-weight:650}
 <p>Toque na seta de download no alto da tela. Em Meus Arquivos → Downloads, abra o HTML com o Chrome ou Samsung Internet.</p>
 <p>Quando aparecerem os botões Atualizar e Demonstração, o aplicativo estará ativo.</p></section>
 </div><div id="interactive" hidden>
+<nav id="assets" aria-label="Par de mercado">
+<button aria-pressed="true">BTC</button><button aria-pressed="false">ETH</button><button aria-pressed="false">SOL</button></nav>
 <section class="hero"><small id="source">BTC/USDT · 15 minutos</small><h1 id="price">BTC / USDT</h1>
 <canvas id="chart" width="640" height="200" aria-label="Últimas 96 velas"></canvas>
 <small id="date">Aguardando histórico</small>
@@ -40,6 +46,12 @@ button:disabled{opacity:.55}button{font-size:14px;font-weight:650}
 <section><h2>Teste histórico · 150 velas</h2><div class="grid"><div><small>Acerto</small><b id="rate">—</b></div><div><small>Retorno simulado</small><b id="result">—</b></div></div>
 <p id="count"></p><p>Saldo inicial de 1.000 USDT fictícios. Este teste histórico não comprova desempenho futuro.</p></section>
 <section><h2>Fechamentos simulados</h2><div id="trades">Aguardando simulação</div></section>
-<footer><small>Treino no aparelho enquanto a página estiver ativa. Consulta a cada minuto e aprende com novas velas fechadas. Sem envio de ordens ou conexão à conta.</small></footer>
+<button hidden id="install">Instalar AlphaBot</button><footer><small>Treino no aparelho enquanto a página estiver ativa. Consulta a cada minuto e aprende com novas velas fechadas. Sem envio de ordens ou conexão à conta.</small></footer>
 </div></main><script>${output[0].code.replaceAll('</script','<\\/script')}</script></html>`;
-await writeFile(process.argv[2] || 'dist/AlphaBot-Mobile.html',html);
+if (web) {
+  await cp('mobile-web', 'dist/mobile', {recursive:true});
+  await writeFile('dist/mobile/index.html',html);
+} else {
+  await mkdir('dist',{recursive:true});
+  await writeFile(process.argv[2] || 'dist/AlphaBot-Mobile.html',html);
+}
