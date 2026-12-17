@@ -1,1 +1,1 @@
-{"testnet":{"error":"HTTP 451"},"market":{"updated":1797521932567,"samples":1533,"hits":5,"total":10,"recent":[0,0,1,0,1,1,1,0,0,1],"end":1797521399999,"next":1}}
+{"testnet":{"error":"HTTP 451"},"market":{"updated":1797537566456,"samples":1550,"hits":6,"total":11,"recent":[0,0,1,0,1,1,1,0,0,1,1],"end":1797536699999,"next":0}}
